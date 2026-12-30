@@ -1,0 +1,14 @@
+koin-compose = { module = "io.insert-koin:koin-compose", version.ref = "koin" }
+koin-compose-viewmodel = { module = "io.insert-koin:koin-compose-viewmodel", version.ref = "koin" }
+
+# The JetBrains (KMP) line, not androidx's: the androidx artifact is Android-only and
+# would leave commonMain without a `viewModel()`. Its metadata variant api-depends on
+# org.jetbrains.androidx.lifecycle:lifecycle-viewmodel, which is where
+# androidx.lifecycle.ViewModel lives, so this one alias is the whole lifecycle stack
+# for commonMain.
+lifecycle-viewmodel-compose = { module = "org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }
+
+navigation-compose = { module = "org.jetbrains.androidx.navigation:navigation-compose", version.ref = "navigation" }
+
+# Compose artifacts are *not* on Maven Central — org.jetbrains.compose.* 404s
+# there and resolves only from the Space repo declared in settings.gradle.kts.

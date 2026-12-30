@@ -1,0 +1,29 @@
+# --- Gradle / Kotlin (JVM) ---
+.gradle/
+.kotlin/
+build/
+
+# --- Android ---
+local.properties
+*.iml
+.idea/
+captures/
+
+# --- Rust backend ---
+backend/target/
+# Cargo.lock stays tracked: this is a workspace of binaries (server, CLI,
+# migrate), not a library — the lockfile pins reproducible builds.
+
+# --- Secrets / local config ---
+# backend/.env.example is the template; the real one is machine-local.
+.env
+.env.*
+!**/.env.example
+# deploy/.env is the compose dev stack's config (loaded automatically by
+# `docker compose -f deploy/docker-compose.dev.yml`), no secrets, and it carries
+# the docs for the port/layout choices — it stays tracked.
+!deploy/.env
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db

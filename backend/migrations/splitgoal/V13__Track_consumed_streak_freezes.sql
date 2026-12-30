@@ -1,0 +1,22 @@
+-- REQ-006: a counter for freezes already spent, so auto-applying one is not
+-- re-charged on every recalculation.
+--
+-- `streak_freezes_available` is both the inventory and, in `evaluate_streak`, the
+-- budget the walk is allowed to spend. Used as both, it is not idempotent: a
+-- recalculation on Monday bridges Tuesday's gap and drops the inventory 2 -> 1,
+-- and the next recalculation on the same Monday walks the same window with a
+-- smaller budget and drops it again. Three recalculations and a couple with two
+-- freezes has none, having missed exactly one day.
+--
+-- Splitting the two makes the walk stable. The budget is everything the couple has
+-- *earned* — available plus spent — which does not move as freezes are consumed,
+-- so the same window always evaluates the same way. `streak_freezes_spent` then
+-- records what has already been charged, and a recalculation only charges the
+-- difference.
+--
+-- A window that slides off an old gap day makes the in-window total *shrink*. The
+-- counter is monotonic (`GREATEST`), so that shrink is neither re-charged nor
+-- refunded: the freeze was spent bridging that day, and a day leaving the window
+-- does not un-bridge it.
+ALTER TABLE couples
+    ADD COLUMN streak_freezes_spent INTEGER NOT NULL DEFAULT 0;

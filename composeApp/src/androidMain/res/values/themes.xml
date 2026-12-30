@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+        Only used before the first Compose frame. Everything the user actually sees is
+        themed by SplitGoalTheme in commonMain; this exists so the window has a
+        background colour rather than a white flash on a dark launch.
+    -->
+    <style name="Theme.SplitGoal" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/splitgoal_bg</item>
+        <item name="android:statusBarColor">@color/splitgoal_bg</item>
+        <item name="android:navigationBarColor">@color/splitgoal_bg</item>
+    </style>
+</resources>

@@ -1,0 +1,27 @@
+[package]
+name = "common"
+description = "Shared auth verification, pooling, migrations, and middleware for SplitGoal. Vendored from auth_service's servers_rust/crates/common and trimmed to what SplitGoal needs (no Redis, no QR)."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+dotenvy.workspace = true
+tower-http.workspace = true
+jsonwebtoken.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+tokio.workspace = true
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
