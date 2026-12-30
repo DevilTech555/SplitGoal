@@ -24,6 +24,10 @@ backend/target/
 # the docs for the port/layout choices — it stays tracked.
 !deploy/.env
 
+# --- Debug probes (machine-local, not for the repo) ---
+**/Probe.kt
+**/SseProbe.kt
+
 # --- OS / editor ---
 .DS_Store
 Thumbs.db
