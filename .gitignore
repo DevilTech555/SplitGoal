@@ -25,8 +25,7 @@ backend/target/
 !deploy/.env
 
 # --- Debug probes (machine-local, not for the repo) ---
-**/Probe.kt
-**/SseProbe.kt
+
 
 # --- OS / editor ---
 .DS_Store
