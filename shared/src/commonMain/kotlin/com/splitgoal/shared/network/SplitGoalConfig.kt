@@ -1,3 +1,8 @@
+package com.splitgoal.shared.network
+
+/**
+ * Root URL configuration for [SplitGoalApi].
+ *
  * A `value class` and not a `data class`: it wraps one string, so it costs nothing
  * over that string while `equals` and `hashCode` are what the plain `String` already
  * had.
@@ -12,3 +17,10 @@
 @kotlin.jvm.JvmInline
 value class SplitGoalConfig(val baseUrl: String) {
     companion object {
+        /** Android emulator loopback pointing at the backend's default port (8084). */
+        val LOCAL: SplitGoalConfig = SplitGoalConfig("http://10.0.2.2:8084")
+
+        /** Host/iOS simulator loopback pointing at the backend's default port (8084). */
+        val LOCALHOST: SplitGoalConfig = SplitGoalConfig("http://127.0.0.1:8084")
+    }
+}

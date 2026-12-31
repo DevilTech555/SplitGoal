@@ -83,9 +83,9 @@ impl AuthGuardState {
         if self.policy.audiences.is_empty() && self.policy.scopes.is_empty() {
             return Err("SPLITGOAL_JWT_AUDIENCE and SPLITGOAL_JWT_SCOPE are both empty; every token would be rejected".to_string());
         }
-        if self.verifier.is_none() && is_production && !self.allow_no_auth {
+        if self.verifier.is_none() && is_production {
             return Err(
-                "JWT_PUBLIC_KEY_PEM is unset in production. Set it, or set SPLITGOAL_ALLOW_NO_AUTH=true to accept unauthenticated requests.".to_string(),
+                "JWT_PUBLIC_KEY_PEM is unset in production. Unauthenticated access is never allowed in production.".to_string(),
             );
         }
         Ok(())
@@ -191,7 +191,7 @@ impl<S: AppStateSource> FromRequestParts<S> for AuthUser {
                 let dev = Self {
                     user_id: synthetic_dev_user(),
                     username: "dev".to_string(),
-                    roles: vec!["admin".to_string()],
+                    roles: vec!["user".to_string()],
                 };
                 // Ensured too, not skipped: the nil-uuid dev caller is a caller
                 // like any other, and a dev stack that 500s on its first POST

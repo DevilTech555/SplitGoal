@@ -24,13 +24,18 @@ pub async fn month_summary(
     year: i32,
     month: u32,
 ) -> Result<CalendarSummaryDto, ApiError> {
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return Err(ApiError::bad_request("INVALID_MONTH", format!("{year}-{month:02}")));
+    }
     let first = NaiveDate::from_ymd_opt(year, month, 1)
         .ok_or_else(|| ApiError::bad_request("INVALID_MONTH", format!("{year}-{month:02}")))?;
-    let last = if month == 12 {
-        NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap()
+    let next_month_start = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1)
     } else {
-        NaiveDate::from_ymd_opt(year, month + 1, 1).unwrap()
-    } - chrono::Duration::days(1);
+        NaiveDate::from_ymd_opt(year, month + 1, 1)
+    }
+    .ok_or_else(|| ApiError::bad_request("INVALID_MONTH", format!("{year}-{month:02}")))?;
+    let last = next_month_start - chrono::Duration::days(1);
 
     let rows = sqlx::query_as::<_, DayAggregate>(
         r#"

@@ -1,3 +1,12 @@
+package com.splitgoal.app.ui
+
+import com.splitgoal.shared.network.ApiException
+import kotlin.concurrent.Volatile
+
+/**
+ * The four states of a screen's data load.
+ *
+ * [Restore] and [Failed.restore] both exist so a failing refresh still has the previous value
  * to show, and the two are only distinguishable if the old value survives into the new
  * state. A screen that ignores [restore] and draws a spinner is free to.
  */
@@ -43,3 +52,17 @@ val <T> UiState<T>.errorOrNull: ApiException?
 
 /**
  * The last good value, kept by the screens that write optimistically.
+ *
+ * Distinct from the `StateFlow` so a ViewModel can mutate the visible state optimistically
+ * without losing the last server-confirmed baseline.
+ */
+class Snapshot<T>(initial: T) {
+    @Volatile
+    private var current: T = initial
+
+    fun get(): T = current
+
+    fun set(value: T) {
+        current = value
+    }
+}

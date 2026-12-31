@@ -35,3 +35,9 @@ interface AuthTokenSource {
  * `iosMain`.
  */
 expect fun platformAuthTokenSource(): AuthTokenSource
+
+/**
+ * Debug/dev-only hook used by Android's `MainActivity` to inject a token passed via
+ * `--es auth_token "$JWT"`. Guarded by `BuildConfig.DEBUG` at the call site.
+ */
+expect fun setAuthTokenOverride(token: String?)

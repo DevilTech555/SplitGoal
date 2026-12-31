@@ -104,5 +104,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(|| async { axum::Json(serde_json::json!({ "status": "ok" })) }));
 
     api.layer(AuthGuardLayer { guard: (*state.auth).clone() })
+        .layer(common::middleware::trace_layer())
+        .layer(common::middleware::propagate_request_id_layer())
+        .layer(common::middleware::set_request_id_layer())
+        .layer(common::middleware::cors_layer())
         .with_state((*state).clone())
 }

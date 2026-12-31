@@ -75,7 +75,8 @@ pub fn today_in(timezone: &str) -> Result<NaiveDate, ApiError> {
 /// * `DAILY` — today, always.
 pub fn scheduled_date_for(template: &TaskTemplateRow, today: NaiveDate) -> Option<NaiveDate> {
     match template.recurrence_type {
-        RecurrenceType::Daily | RecurrenceType::OneOff => Some(template.created_at.date_naive()),
+        RecurrenceType::Daily => Some(today),
+        RecurrenceType::OneOff => Some(template.created_at.date_naive()),
         RecurrenceType::Weekly => {
             let weekday = iso_weekday(today);
             let days = template.recurrence_days.as_deref().unwrap_or(&[0, 1, 2, 3, 4, 5, 6]);
@@ -115,6 +116,7 @@ pub async fn materialize_for_date(
         INSERT INTO task_instances (template_id, couple_id, scheduled_date, task_type, status, points_awarded)
         SELECT t.id, t.couple_id, $2, t.task_type, 'PENDING', 0
           FROM task_templates t
+          JOIN couples c ON c.id = t.couple_id
          WHERE t.couple_id = $1
            AND t.is_active = TRUE
            AND (
@@ -122,7 +124,7 @@ pub async fn materialize_for_date(
               OR (t.recurrence_type = 'WEEKLY' AND $3 = ANY (
                     SELECT unnest(COALESCE(t.recurrence_days, ARRAY[0,1,2,3,4,5,6]::SMALLINT[]))
                 ))
-              OR (t.recurrence_type = 'ONE_OFF' AND t.created_at::DATE = $2)
+              OR (t.recurrence_type = 'ONE_OFF' AND (t.created_at AT TIME ZONE c.timezone)::DATE = $2)
            )
         ON CONFLICT (template_id, scheduled_date) DO NOTHING
         "#,
@@ -152,6 +154,8 @@ pub async fn daily_tasks(
                COALESCE(
                  (SELECT json_agg(json_build_object(
                      'user_id', c.user_id,
+                     'proof_note', c.proof_note,
+                     'proof_image_url', c.proof_image_url,
                      'completed_at', c.completed_at
                   ))
                     FROM task_completions c WHERE c.instance_id = i.id),
@@ -236,7 +240,7 @@ pub enum CheckOutcome {
     /// A no-op: already complete, or the task is not the caller's to do.
     AlreadyComplete,
     /// Solo, or the second half of a duo. Points paid to `user_id`.
-    Completed { instance_id: Uuid, points: i32 },
+    Completed { instance_id: Uuid, points: i32, duo: bool },
     /// Duo 1/2. `PARTIAL`, zero points.
     Partial { instance_id: Uuid, completed_count: usize },
 }
@@ -253,17 +257,6 @@ pub async fn check_off(
     proof: (Option<String>, Option<String>),
 ) -> Result<CheckOutcome, ApiError> {
     let mut tx = conn.begin().await?;
-
-    // REQ-003 gate: the instance must belong to a couple the caller is in.
-    let membership = sqlx::query_scalar::<_, Uuid>(
-        "SELECT couple_id FROM couple_members WHERE couple_id = (SELECT couple_id FROM task_instances WHERE id = $1) AND user_id = $2",
-    )
-    .bind(instance_id)
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| ApiError::forbidden("NOT_A_MEMBER", "You are not a member of this task's couple"))?;
-    let _ = membership;
 
     let instance = sqlx::query_as::<_, TaskInstanceRow>(
         r#"
@@ -282,13 +275,28 @@ pub async fn check_off(
     .await?
     .ok_or_else(|| ApiError::not_found("INSTANCE_NOT_FOUND", "Task instance not found"))?;
 
+    // REQ-003 gate: the instance must belong to a couple the caller is in.
+    let is_member = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM couple_members WHERE couple_id = $1 AND user_id = $2)",
+    )
+    .bind(instance.couple_id)
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !is_member {
+        return Err(ApiError::forbidden("NOT_A_MEMBER", "You are not a member of this task's couple"));
+    }
+
     // REQ-002: is this instance mine to check off?
     let actionable = match instance.assignee_mode {
         Some(AssigneeMode::SpecificUser) => instance.assigned_user_id == Some(user_id),
         Some(AssigneeMode::Either) | Some(AssigneeMode::Both) | None => true,
     };
     if !actionable {
-        return Ok(CheckOutcome::AlreadyComplete);
+        return Err(ApiError::forbidden(
+            "NOT_ASSIGNEE",
+            "This task is assigned to your partner",
+        ));
     }
 
     let already = sqlx::query_scalar::<_, bool>(
@@ -361,19 +369,18 @@ pub async fn check_off(
             .iter()
             .map(|r| {
                 Ok((
-                    r.try_get::<Uuid, _>("user_id")
-                    .unwrap_or_else(|e| panic!("user_id: {e:?}")),
-                    r.try_get::<i64, _>("owed")
-                    .unwrap_or_else(|e| panic!("owed: {e:?}")),
+                    r.try_get::<Uuid, _>("user_id")?,
+                    r.try_get::<i64, _>("owed")?,
                 ))
             })
-            .collect::<Result<Vec<(Uuid, i64)>, sqlx::Error>>()?;
+            .collect::<Result<Vec<(Uuid, i64)>, sqlx::Error>>()
+            .map_err(ApiError::from_pg)?;
 
             for (completer, owed) in &owed {
                 if *owed == 0 {
                     continue;
                 }
-                append_ledger_entry(&mut *tx, instance.couple_id, *completer, points, PointReason::DuoTask, Some(instance_id)).await?;
+                append_ledger_entry(&mut *tx, instance.couple_id, *completer, *owed as i32, PointReason::DuoTask, Some(instance_id)).await?;
             }
         } else {
             append_ledger_entry(&mut *tx, instance.couple_id, user_id, points, PointReason::SoloTask, Some(instance_id)).await?;
@@ -406,7 +413,7 @@ pub async fn check_off(
 
         tx.commit().await?;
 
-        return Ok(CheckOutcome::Completed { instance_id, points });
+        return Ok(CheckOutcome::Completed { instance_id, points, duo: is_duo });
     }
 
     // Duo 1/2.
@@ -427,7 +434,7 @@ pub async fn uncheck(
     _state: &AppState,
     instance_id: Uuid,
     user_id: Uuid,
-) -> Result<(), ApiError> {
+) -> Result<InstanceStatus, ApiError> {
     let mut tx = conn.begin().await?;
 
     let instance = sqlx::query_as::<_, TaskInstanceRow>(
@@ -446,6 +453,21 @@ pub async fn uncheck(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ApiError::not_found("INSTANCE_NOT_FOUND", "Task instance not found"))?;
+
+    // Verify membership before revealing scheduled_date / UNCHECK_PAST_DAY.
+    let is_member = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM couple_members WHERE couple_id = $1 AND user_id = $2)",
+    )
+    .bind(instance.couple_id)
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !is_member {
+        return Err(ApiError::forbidden(
+            "NOT_A_MEMBER",
+            "You are not a member of this task's couple",
+        ));
+    }
 
     let today = today_in_couple(&mut *tx, instance.couple_id).await?;
     if instance.scheduled_date != today {
@@ -467,13 +489,14 @@ pub async fn uncheck(
     .await?;
 
     if removal.is_none() {
-        return Ok(()); // CON-004: already unchecked.
+        return Ok(instance.status); // CON-004: already unchecked.
     }
 
     // Offset the ledger: find what was paid and cancel it. A negative delta is
     // allowed by the schema's `delta INTEGER NOT NULL` (no CHECK on sign).
+    // Ordered by `seq DESC` (not `created_at`) so ties within a transaction resolve deterministically.
     let paid: Option<(PointReason, i32)> = sqlx::query_as(
-        "SELECT reason, delta FROM point_transactions WHERE reference_id = $1 AND user_id = $2 ORDER BY created_at DESC LIMIT 1",
+        "SELECT reason, delta FROM point_transactions WHERE reference_id = $1 AND user_id = $2 ORDER BY seq DESC LIMIT 1",
     )
     .bind(instance_id)
     .bind(user_id)
@@ -497,7 +520,7 @@ pub async fn uncheck(
         .fetch_one(&mut *tx)
         .await?;
 
-    if remaining == 0 {
+    let new_status = if remaining == 0 {
         sqlx::query(
             r#"
             UPDATE task_instances
@@ -508,6 +531,7 @@ pub async fn uncheck(
         .bind(instance_id)
         .execute(&mut *tx)
         .await?;
+        InstanceStatus::Pending
     } else {
         // 2/2 -> 1/2. The ledger is undone one row at a time (above) and the
         // instance has to follow it: `points_awarded` is non-zero only on a
@@ -526,17 +550,13 @@ pub async fn uncheck(
         .bind(instance_id)
         .execute(&mut *tx)
         .await?;
-    }
+        InstanceStatus::Partial
+    };
 
     tx.commit().await?;
-    Ok(())
+    Ok(new_status)
 }
 
 pub async fn today_in_couple(conn: &mut sqlx::PgConnection, couple_id: Uuid) -> Result<NaiveDate, ApiError> {
-    let tz: String = sqlx::query_scalar("SELECT timezone FROM couples WHERE id = $1")
-        .bind(couple_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .unwrap_or_else(|| "UTC".to_string());
-    today_in(&tz)
+    today_in_conn(conn, couple_id).await
 }

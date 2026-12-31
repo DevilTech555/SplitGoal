@@ -27,27 +27,32 @@
 CREATE OR REPLACE FUNCTION couple_member_active_cap() RETURNS TRIGGER AS $$
 DECLARE
     member_count INTEGER;
-    couple_status TEXT;
+    couple_row   RECORD;
 BEGIN
-    SELECT status INTO couple_status FROM couples WHERE id = NEW.couple_id;
+    FOR couple_row IN
+        SELECT DISTINCT c.id, c.status
+          FROM new_rows nr
+          JOIN couples c ON c.id = nr.couple_id
+    LOOP
+        IF couple_row.status <> 'ACTIVE' THEN
+            CONTINUE;
+        END IF;
 
-    IF couple_status <> 'ACTIVE' THEN
-        RETURN NEW;
-    END IF;
+        SELECT COUNT(*) INTO member_count
+          FROM couple_members
+         WHERE couple_id = couple_row.id;
 
-    SELECT COUNT(*) INTO member_count
-      FROM couple_members
-     WHERE couple_id = NEW.couple_id;
+        IF member_count > 2 THEN
+            RAISE EXCEPTION 'Couple already has 2 active members'
+                USING ERRCODE = '23514', HINT = 'REQ-001: max 2 members per couple';
+        END IF;
+    END LOOP;
 
-    IF member_count > 2 THEN
-        RAISE EXCEPTION 'Couple already has 2 active members'
-            USING ERRCODE = '23514', HINT = 'REQ-001: max 2 members per couple';
-    END IF;
-
-    RETURN NEW;
+    RETURN NULL;
 END;
 $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER trg_couple_member_active_cap
     AFTER INSERT ON couple_members
+    REFERENCING NEW TABLE AS new_rows
     FOR EACH STATEMENT EXECUTE FUNCTION couple_member_active_cap();

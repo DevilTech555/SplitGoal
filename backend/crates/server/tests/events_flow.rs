@@ -18,18 +18,7 @@
 //! So the assertions here are about *which events are absent*, which is the only
 //! kind a `try_recv` on a broadcast channel can actually get wrong.
 //!
-//! Subscribing goes through the `EventBus` and not through `GET /v1/events/stream`
-//! on purpose. The route's response is a stream that never ends — `KeepAlive`
-//! writes a comment every 15 seconds forever — so reading it means holding a
-//! `Body` as a `Stream` and awaiting the first frame under a timeout, which tests
-//! the *framing* once and then makes every assertion after it a race against a
-//! socket. The route is covered by `stream_is_sse_and_scoped_to_the_couple`
-//! below, which checks the one thing a unit test cannot: that the couple filter
-//! runs on the server and an unpaired caller gets a 404 rather than an empty
-//! stream that silently never fires.
-//!
-//! Needs a database, like the other three files. Skipped rather than failed
-//! without one.
+//! Needs a database, like the other files. Skipped rather than failed without one.
 //!
 //! The fixture is `#[path]`-included from `support/fixture.rs`.
 
@@ -43,6 +32,7 @@ use serde_json::{json, Value};
 use server::events::ServerEvent;
 use tokio::sync::broadcast::Receiver;
 use tower::ServiceExt;
+use uuid::Uuid;
 
 // ------------------------------------------------------------------- helpers ---
 
@@ -55,21 +45,7 @@ fn subscribe(fx: &fixture::Fixture) -> Receiver<ServerEvent> {
 
 /// Drains what has arrived, so an assertion about absence is about *this* action
 /// and not about the fixture's own setup.
-///
-/// Nothing in `couple_fixture` publishes — pairing emits no event — so this
-/// returns empty today. It is here because the next event to be added is a
-/// `COUPLE_JOINED`-shaped one and an assertion written as "exactly one event"
-/// then fails for a reason that has nothing to do with what it is testing.
-fn drained(mut rx: Receiver<ServerEvent>) -> Vec<ServerEvent> {
-    let mut out = Vec::new();
-    while let Ok(event) = rx.try_recv() {
-        out.push(event);
-    }
-    out
-}
-
-/// The events that have arrived, asserting nothing arrived too early.
-fn taken(mut rx: Receiver<ServerEvent>) -> Vec<ServerEvent> {
+fn drained(rx: &mut Receiver<ServerEvent>) -> Vec<ServerEvent> {
     let mut out = Vec::new();
     while let Ok(event) = rx.try_recv() {
         out.push(event);
@@ -125,7 +101,7 @@ async fn a_solo_check_announces_one_event_and_a_duo_two() {
         .await;
     assert_eq!(status, 200, "solo check: {body}");
 
-    let events = drained(rx.by_ref());
+    let events = drained(&mut rx);
     assert_eq!(
         names(&events),
         vec!["TASK_CHECKED"],
@@ -159,14 +135,17 @@ async fn a_solo_check_announces_one_event_and_a_duo_two() {
     assert_eq!(status, 200, "duo 2/2: {body}");
     assert_eq!(body["status"], "COMPLETED", "{body}");
 
-    let events = drained(rx.by_ref());
+    let events = drained(&mut rx);
     assert_eq!(
         names(&events),
         vec!["TASK_CHECKED", "TASK_CHECKED", "DUO_COMPLETED"],
         "a duo is 1/2 then 2/2, and only the second one pays: {events:?}"
     );
 
-    let ServerEvent::DuoCompleted { points_awarded_each, .. } = &events[2] else {
+    let ServerEvent::DuoCompleted {
+        points_awarded_each, ..
+    } = &events[2]
+    else {
         panic!("expected a duo payout, got {:?}", events[2]);
     };
     // base 20 * 1.5, and the same figure to *both* partners (REQ-003) — not 60,
@@ -180,8 +159,8 @@ async fn a_solo_check_announces_one_event_and_a_duo_two() {
 /// so. Without it a partner watching a duo go 2/2 → 1/2 keeps a completed task on
 /// screen with nothing on the wire to contradict it.
 #[tokio::test]
-async fn an_uncheck_is_a_task_checked_event_with_a_pending_status() {
-    let url = require_db("an_uncheck_is_a_task_checked_event_with_a_pending_status").await;
+async fn an_uncheck_is_a_task_checked_event_with_a_partial_status() {
+    let url = require_db("an_uncheck_is_a_task_checked_event_with_a_partial_status").await;
     let fx = couple_fixture(&url, "events-uncheck").await;
 
     let duo = make_template(&fx, json!({"title": "Duo", "task_type": "DUO", "base_points": 20})).await;
@@ -201,14 +180,22 @@ async fn an_uncheck_is_a_task_checked_event_with_a_pending_status() {
 
     let mut rx = subscribe(&fx);
     let (status, body) = fx
-        .call("POST", &format!("/v1/tasks/instances/{instance}/uncheck"), &fx.alice, json!({}))
+        .call(
+            "POST",
+            &format!("/v1/tasks/instances/{instance}/uncheck"),
+            &fx.alice,
+            json!({}),
+        )
         .await;
     assert_eq!(status, 200, "uncheck: {body}");
 
-    let events = drained(rx.by_ref());
+    let events = drained(&mut rx);
     assert_eq!(names(&events), vec!["TASK_CHECKED"], "{events:?}");
     let payload = serde_json::to_value(&events[0]).expect("serialize");
-    assert_eq!(payload["status"], "PENDING", "the status is what distinguishes it: {payload}");
+    assert_eq!(
+        payload["status"], "PARTIAL",
+        "the status is what distinguishes it (2/2 -> 1/2): {payload}"
+    );
     assert_eq!(payload["type"], "TASK_CHECKED", "{payload}");
 
     fx.teardown().await;
@@ -221,27 +208,41 @@ async fn a_repeat_check_is_silent() {
     let url = require_db("a_repeat_check_is_silent").await;
     let fx = couple_fixture(&url, "events-noop").await;
 
-    let solo = make_template(&fx, json!({"title": "Solo", "task_type": "SOLO", "base_points": 20})).await;
+    let solo =
+        make_template(&fx, json!({"title": "Solo", "task_type": "SOLO", "base_points": 20})).await;
     let instance = fx.instance_of(&fx.alice, &solo).await;
 
     let (status, body) = fx
-        .call("POST", &format!("/v1/tasks/instances/{instance}/check"), &fx.alice, json!({}))
+        .call(
+            "POST",
+            &format!("/v1/tasks/instances/{instance}/check"),
+            &fx.alice,
+            json!({}),
+        )
         .await;
     assert_eq!(status, 200, "first check: {body}");
 
     let mut rx = subscribe(&fx);
     let (status, body) = fx
-        .call("POST", &format!("/v1/tasks/instances/{instance}/check"), &fx.alice, json!({}))
+        .call(
+            "POST",
+            &format!("/v1/tasks/instances/{instance}/check"),
+            &fx.alice,
+            json!({}),
+        )
         .await;
     assert_eq!(status, 200, "repeat check: {body}");
     assert_eq!(body["noop"], true, "{body}");
-    assert!(drained(rx.by_ref()).is_empty(), "a no-op check must not re-announce");
+    assert!(
+        drained(&mut rx).is_empty(),
+        "a no-op check must not re-announce"
+    );
 
     fx.teardown().await;
 }
 
 /// A nudge, and the rate limit's shadow on the stream: the second nudge inside the
-/// cooldown is a 429 from the service, so it never reaches the publish and the
+/// cooldown is a 409 from the service, so it never reaches the publish and the
 /// partner's stream stays quiet. The event is the *consequence* of the gate in
 /// `services/nudges.rs`, not an independent thing.
 #[tokio::test]
@@ -249,27 +250,49 @@ async fn a_nudge_announces_once_per_cooldown() {
     let url = require_db("a_nudge_announces_once_per_cooldown").await;
     let fx = couple_fixture(&url, "events-nudge").await;
 
-    let solo = make_template(&fx, json!({"title": "Dishes", "task_type": "SOLO", "base_points": 10})).await;
-    let instance = fx.instance_of(&fx.alice, &solo).await;
-    let path = format!("/v1/tasks/instances/{instance}/nudge");
+    let duo = make_template(
+        &fx,
+        json!({"title": "Dishes", "task_type": "DUO", "assignee_mode": "BOTH", "base_points": 10}),
+    )
+    .await;
+    let instance = fx.instance_of(&fx.alice, &duo).await;
 
+    // REQ-008: only a PARTIAL duo task can be nudged.
+    let (status, body) = fx
+        .call(
+            "POST",
+            &format!("/v1/tasks/instances/{instance}/check"),
+            &fx.alice,
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "alice check duo 1/2: {body}");
+    assert_eq!(body["status"], "PARTIAL", "{body}");
+
+    let path = format!("/v1/tasks/instances/{instance}/nudge");
     let mut rx = subscribe(&fx);
 
-    let (status, _) = fx
+    let (status, body) = fx
         .call("POST", &path, &fx.bob, json!({"message": "dishes?"}))
         .await;
-    assert_eq!(status, 204, "first nudge");
+    assert_eq!(status, 204, "first nudge: {body}");
 
-    let events = drained(rx.by_ref());
+    let events = drained(&mut rx);
     assert_eq!(names(&events), vec!["PARTNER_NUDGE"], "{events:?}");
     let payload = serde_json::to_value(&events[0]).expect("serialize");
     assert_eq!(payload["nudged_by"], fx.bob.id.to_string(), "{payload}");
     assert_eq!(payload["message"], "dishes?", "{payload}");
 
     // The cooldown: 4 hours, configured on the fixture's `ServerConfig`.
-    let (status, body) = fx.call("POST", &path, &fx.bob, json!({"message": "again"})).await;
-    assert_eq!(status, 429, "second nudge inside the cooldown: {body}");
-    assert!(drained(rx.by_ref()).is_empty(), "a rejected nudge must not be announced");
+    let (status, body) = fx
+        .call("POST", &path, &fx.bob, json!({"message": "again"}))
+        .await;
+    assert_eq!(status, 409, "second nudge inside the cooldown: {body}");
+    assert_eq!(body["error"]["code"], "NUDGE_TOO_SOON", "{body}");
+    assert!(
+        drained(&mut rx).is_empty(),
+        "a rejected nudge must not be announced"
+    );
 
     fx.teardown().await;
 }
@@ -282,8 +305,27 @@ async fn a_redemption_announces_with_its_price() {
     let url = require_db("a_redemption_announces_with_its_price").await;
     let fx = couple_fixture(&url, "events-redeem").await;
 
+    // Earn points so Bob can afford the reward.
+    let solo =
+        make_template(&fx, json!({"title": "Earn", "task_type": "SOLO", "base_points": 40})).await;
+    let instance = fx.instance_of(&fx.bob, &solo).await;
     let (status, body) = fx
-        .call("POST", "/v1/rewards", &fx.alice, json!({"title": "Movie", "cost_points": 40}))
+        .call(
+            "POST",
+            &format!("/v1/tasks/instances/{instance}/check"),
+            &fx.bob,
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "earn points: {body}");
+
+    let (status, body) = fx
+        .call(
+            "POST",
+            "/v1/rewards",
+            &fx.alice,
+            json!({"title": "Movie", "cost_points": 40}),
+        )
         .await;
     assert_eq!(status, 201, "reward: {body}");
     let reward = body["id"].as_str().expect("reward id").to_string();
@@ -294,14 +336,19 @@ async fn a_redemption_announces_with_its_price() {
             "POST",
             &format!("/v1/rewards/{reward}/redeem"),
             &fx.bob,
-            json!({"idempotency_key": "evt-redeem-1"}),
+            json!({"idempotency_key": Uuid::now_v7()}),
         )
         .await;
     assert_eq!(status, 201, "redeem: {body}");
 
-    let events = drained(rx.by_ref());
+    let events = drained(&mut rx);
     assert_eq!(names(&events), vec!["REWARD_REDEEMED"], "{events:?}");
-    let ServerEvent::RewardRedeemed { redeemed_by, cost_points, .. } = &events[0] else {
+    let ServerEvent::RewardRedeemed {
+        redeemed_by,
+        cost_points,
+        ..
+    } = &events[0]
+    else {
         panic!("expected a redemption, got {:?}", events[0]);
     };
     assert_eq!(*redeemed_by, fx.bob.id);
@@ -323,9 +370,10 @@ async fn a_redemption_announces_with_its_price() {
 async fn stream_is_sse_and_scoped_to_the_couple() {
     let url = require_db("stream_is_sse_and_scoped_to_the_couple").await;
     let fx = couple_fixture(&url, "events-route").await;
+    let loner_id = Uuid::now_v7();
     let loner = fixture::User {
-        id: Uuid::now_v7(),
-        token: fixture::mint(Uuid::now_v7(), "t-events-loner"),
+        id: loner_id,
+        token: fixture::mint(loner_id, "t-events-loner"),
     };
     // Synced but never paired: a user with no couple, which is the 404's subject.
     let (status, body) = fx
@@ -363,8 +411,15 @@ async fn stream_is_sse_and_scoped_to_the_couple() {
         .expect("request");
     let res = fx.router.clone().oneshot(req).await.expect("response");
 
-    assert_eq!(res.status(), StatusCode::NOT_FOUND, "unpaired stream: {}", res.status());
-    let bytes = axum::body::to_bytes(res.into_body(), 1 << 16).await.expect("body");
+    assert_eq!(
+        res.status(),
+        StatusCode::NOT_FOUND,
+        "unpaired stream: {}",
+        res.status()
+    );
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 16)
+        .await
+        .expect("body");
     let parsed: Value = serde_json::from_slice(&bytes).expect("json error body");
     assert_eq!(parsed["error"]["code"], "NO_COUPLE", "{parsed}");
 
@@ -385,38 +440,115 @@ async fn another_couple_on_the_same_bus_hears_nothing() {
     let url = require_db("another_couple_on_the_same_bus_hears_nothing").await;
     let fx = couple_fixture(&url, "events-peer").await;
 
-    // A second couple, on the *same* `EventBus` the fixture built. A fresh
-    // `couple_fixture` would build its own bus and prove nothing.
-    let (status, body) = fx.call("POST", "/v1/couples", &fx.bob, json!({"name": "Peer"})).await;
-    // Bob is already in a couple, so this is the cap or a 409 — either way the
-    // peer couple needs two *fresh* users, which is what makes this a bus-level
-    // test rather than a router one.
-    let _ = (status, body);
-
-    let outsider_a = fixture::User { id: Uuid::now_v7(), token: String::new() };
-    let outsider_b = fixture::User { id: Uuid::now_v7(), token: String::new() };
+    // A second couple on the *same* router and `EventBus` the fixture built.
+    let outsider_a_id = Uuid::now_v7();
+    let outsider_b_id = Uuid::now_v7();
+    let outsider_a = fixture::User {
+        id: outsider_a_id,
+        token: fixture::mint(outsider_a_id, "t-events-peer-a"),
+    };
+    let outsider_b = fixture::User {
+        id: outsider_b_id,
+        token: fixture::mint(outsider_b_id, "t-events-peer-b"),
+    };
     for who in [&outsider_a, &outsider_b] {
-        let mut token_holder = who.token.clone();
-        token_holder = fixture::mint(who.id, &format!("t-events-peer-{}", who.id));
-        let _ = &mut token_holder;
+        let (status, body) = fx
+            .call(
+                "POST",
+                "/v1/users/sync",
+                who,
+                json!({"display_name": who.id.to_string()}),
+            )
+            .await;
+        assert_eq!(status, 200, "sync outsider: {body}");
     }
 
-    // Subscribed to the bus, not to a couple: it sees every event on the wire,
-    // which is exactly the position `routes/events.rs`'s filter is protecting.
+    let (status, body) = fx
+        .call("POST", "/v1/couples", &outsider_a, json!({"name": "Peer"}))
+        .await;
+    assert_eq!(status, 201, "create peer couple: {body}");
+    let peer_couple: Uuid = body["id"].as_str().expect("peer couple id").parse().expect("uuid");
+    let code = body["invite_code"].as_str().expect("invite_code").to_string();
+
+    let (status, body) = fx
+        .call(
+            "POST",
+            "/v1/couples/join",
+            &outsider_b,
+            json!({"invite_code": code}),
+        )
+        .await;
+    assert_eq!(status, 200, "join peer couple: {body}");
+    assert_ne!(peer_couple, fx.couple);
+
+    // Subscribe to the actual SSE stream as the *other* couple.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/events/stream")
+        .header("authorization", format!("Bearer {}", outsider_a.token))
+        .body(Body::empty())
+        .expect("request");
+    let res = fx.router.clone().oneshot(req).await.expect("response");
+    assert_eq!(res.status(), StatusCode::OK, "peer SSE stream");
+    let mut peer_body = res.into_body();
+
+    // Also subscribe to the bus directly to prove the event *did* publish.
     let mut rx = subscribe(&fx);
 
-    let solo = make_template(&fx, json!({"title": "Solo", "task_type": "SOLO", "base_points": 20})).await;
+    let solo =
+        make_template(&fx, json!({"title": "Solo", "task_type": "SOLO", "base_points": 20})).await;
     let instance = fx.instance_of(&fx.alice, &solo).await;
     let (status, body) = fx
-        .call("POST", &format!("/v1/tasks/instances/{instance}/check"), &fx.alice, json!({}))
+        .call(
+            "POST",
+            &format!("/v1/tasks/instances/{instance}/check"),
+            &fx.alice,
+            json!({}),
+        )
         .await;
     assert_eq!(status, 200, "check: {body}");
 
-    // The bus carries it once, for this couple, and the couple is the fixture's.
-    let events = drained(rx.by_ref());
+    let events = drained(&mut rx);
     assert_eq!(names(&events), vec!["TASK_CHECKED"], "{events:?}");
     assert_eq!(events[0].couple_id(), fx.couple);
+    assert_ne!(events[0].couple_id(), peer_couple);
 
-    let _ = (outsider_a, outsider_b);
+    // The peer couple's SSE body must not receive couple 1's event within a short window.
+    let leaked = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        http_body_util_frame(&mut peer_body),
+    )
+    .await;
+    assert!(leaked.is_err(), "peer couple SSE stream leaked event: {leaked:?}");
+
+    let p = fixture::pool(&url);
+    sqlx::query("DELETE FROM couples WHERE id = $1")
+        .bind(peer_couple)
+        .execute(&p)
+        .await
+        .ok();
+    for u in [&outsider_a, &outsider_b] {
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(u.id)
+            .execute(&p)
+            .await
+            .ok();
+    }
     fx.teardown().await;
+}
+
+/// Awaits the next data frame on an Axum response body without pulling in `http-body-util`.
+async fn http_body_util_frame(body: &mut Body) -> Option<axum::body::Bytes> {
+    use axum::body::HttpBody;
+    use std::future::poll_fn;
+    loop {
+        match poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx)).await? {
+            Ok(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    return Some(data);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
 }

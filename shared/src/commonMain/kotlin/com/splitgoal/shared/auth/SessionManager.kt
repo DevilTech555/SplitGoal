@@ -40,15 +40,46 @@ class SessionManager(
 
     private val mutex = Mutex()
 
-    private val initial: String? = store.read()
+    private val initialRaw: String? = store.read()?.takeIf { it.isNotBlank() }
+    private val initialParsed: AccessToken? = initialRaw?.let { AccessToken.parse(it) }
+
+    private val initialSnapshot: CachedToken? =
+        if (initialRaw != null && initialParsed != null) {
+            CachedToken(initialRaw, initialParsed)
+        } else {
+            null
+        }
 
     private val _state = MutableStateFlow(
-        initial?.let { Session.State.SignedIn(it) } ?: Session.State.SignedOut,
+        initialSnapshot?.let { Session.State.SignedIn(it.raw) } ?: Session.State.SignedOut,
     )
     val state: StateFlow<Session.State> = _state.asStateFlow()
 
-    /** The parsed token in memory, so [cachedUserId] does not re-decode. */
-    private var cached: AccessToken? = initial?.let { AccessToken.parse(it) }
+    /** Atomically paired raw token and parsed claims so reads never tear or go stale. */
+    @kotlin.concurrent.Volatile
+    private var snapshot: CachedToken? = initialSnapshot
+
+    private class CachedToken(val raw: String, val parsed: AccessToken?)
+
+    /**
+     * Reconcile the in-memory cache against [store] so external changes (or a clear)
+     * never leave a stale `userId()` or `isExpired()` behind.
+     */
+    private fun resolveCurrent(): CachedToken? {
+        val raw = store.read()?.takeIf { it.isNotBlank() } ?: run {
+            snapshot = null
+            return null
+        }
+        val current = snapshot
+        if (current != null && current.raw == raw) return current
+        val parsed = AccessToken.parse(raw) ?: run {
+            snapshot = null
+            return null
+        }
+        val next = CachedToken(raw, parsed)
+        snapshot = next
+        return next
+    }
 
     /**
      * The token to send, or null.
@@ -59,12 +90,12 @@ class SessionManager(
      * should take effect without a reinstall. The cost is a keychain read per
      * request, which is microseconds against a round trip.
      */
-    override suspend fun currentToken(): String? = store.read()
+    override suspend fun currentToken(): String? = resolveCurrent()?.raw
 
-    override suspend fun cachedUserId(): String? = cached?.subject
+    override suspend fun cachedUserId(): String? = resolveCurrent()?.parsed?.subject
 
     /** The `sub` of a token without going to storage. */
-    fun userId(): String? = cached?.subject
+    fun userId(): String? = resolveCurrent()?.parsed?.subject
 
     /**
      * Install a token.
@@ -80,7 +111,7 @@ class SessionManager(
             )
         mutex.withLock {
             store.write(rawToken)
-            cached = token
+            snapshot = CachedToken(rawToken, token)
             _state.value = Session.State.SignedIn(rawToken)
         }
         return Result.success(Unit)
@@ -96,7 +127,7 @@ class SessionManager(
     suspend fun signOut() {
         mutex.withLock {
             store.clear()
-            cached = null
+            snapshot = null
             _state.value = Session.State.SignedOut
         }
     }
@@ -109,29 +140,25 @@ class SessionManager(
      * sent in the last 30 seconds of a token's life would otherwise be a coin flip.
      */
     suspend fun isExpired(leewaySeconds: Long = 30): Boolean? =
-        cached?.isExpired(clock(), leewaySeconds)
+        resolveCurrent()?.parsed?.isExpired(clock(), leewaySeconds)
 
     /**
      * Replace the token from a refresh.
      *
-     * [tokenSupplier] is injected rather than a URL because the client does not
-     * call the auth server — the auth SDK does (CON-001), and which SDK is a host
-     * concern. The manager's job is to accept the new value and keep the state
-     * coherent, not to know where it came from.
+     * [tokenSupplier] and [AccessToken.parse] both run inside [mutex] so concurrent
+     * refreshes cannot interleave and overwrite a newer token with an older one.
      *
      * Returns false when the supplier produced nothing usable, leaving the previous
      * token in place rather than clearing the session on a failed refresh. A failed
      * refresh is a transient; only a 401 from the backend should sign out.
      */
-    suspend fun refresh(tokenSupplier: suspend () -> String?): Boolean {
-        val next = tokenSupplier() ?: return false
-        val parsed = AccessToken.parse(next) ?: return false
-        mutex.withLock {
-            store.write(next)
-            cached = parsed
-            _state.value = Session.State.SignedIn(next)
-        }
-        return true
+    suspend fun refresh(tokenSupplier: suspend () -> String?): Boolean = mutex.withLock {
+        val next = tokenSupplier() ?: return@withLock false
+        val parsed = AccessToken.parse(next) ?: return@withLock false
+        store.write(next)
+        snapshot = CachedToken(next, parsed)
+        _state.value = Session.State.SignedIn(next)
+        true
     }
 
     companion object {

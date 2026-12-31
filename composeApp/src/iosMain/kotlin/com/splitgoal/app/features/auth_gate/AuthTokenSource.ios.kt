@@ -15,15 +15,28 @@ import platform.Foundation.NSUserDefaults
  * the defaults file is reachable from the Mac with `defaults write` or a plain text
  * editor — which is the only way to get a token into a simulator at all.
  *
- * Once [com.splitgoal.shared.auth.SessionManager.signIn] accepts it, the keychain copy is
- * the one that matters and this key is read exactly once per install.
+ * Dev-only convenience: `NSUserDefaults` is plaintext storage on the simulator container
+ * and should only be used to seed a token during local testing. Once
+ * [com.splitgoal.shared.auth.SessionManager.signIn] accepts it, the keychain copy is
+ * the one that matters and this key is read once per install.
  */
 private object IosAuthTokenSource : AuthTokenSource {
 
+    @kotlin.concurrent.Volatile
+    private var override: String? = null
+
     override suspend fun acquire(): String? =
-        NSUserDefaults.standardUserDefaults
+        override ?: NSUserDefaults.standardUserDefaults
             .stringForKey("splitgoal.auth_token")
             ?.takeIf { it.isNotBlank() }
+
+    fun setOverride(token: String?) {
+        override = token?.takeIf { it.isNotBlank() }
+    }
 }
 
 actual fun platformAuthTokenSource(): AuthTokenSource = IosAuthTokenSource
+
+actual fun setAuthTokenOverride(token: String?) {
+    IosAuthTokenSource.setOverride(token)
+}

@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response, Sse};
 use axum::response::sse::{Event, KeepAlive};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 pub async fn stream(State(state): State<AppState>, user: AuthUser) -> Result<Response, ApiError> {
     let mut conn = state.pool.acquire().await?;
@@ -23,14 +24,29 @@ pub async fn stream(State(state): State<AppState>, user: AuthUser) -> Result<Res
     let couple_id = view.couple.id;
     let rx = state.events.subscribe();
 
-    // `Sse` wants a `TryStream`, so `filter_map` would need an async closure
-    // returning `Option<Result<..>>` for no reason. `filter` the event, then
-    // `map` onto the wire format: two plain passes, same result.
-    let stream = BroadcastStream::new(rx)
-        .filter_map(|received| received.ok())
-        .filter(move |event| event.couple_id() == couple_id)
-        // `Sse` needs a `TryStream`, so the last step has to yield a `Result`.
-        .map(|event| serde_json::to_string(&event).map(|payload| Event::default().event(event.name()).data(payload)));
+    // `Sse` wants a `TryStream` yielding `Result<Event, _>`. When a slow consumer
+    // falls behind the broadcast buffer, log the gap and emit a synthetic `RESYNC`
+    // event so the client knows to re-fetch state instead of silently losing updates.
+    let stream = BroadcastStream::new(rx).filter_map(move |received| match received {
+        Ok(event) if event.couple_id() == couple_id => Some(
+            serde_json::to_string(&event)
+                .map(|payload| Event::default().event(event.name()).data(payload)),
+        ),
+        Ok(_) => None,
+        Err(BroadcastStreamRecvError::Lagged(skipped)) => {
+            tracing::warn!(
+                couple_id = %couple_id,
+                skipped,
+                "SSE consumer lagged behind broadcast buffer; emitting RESYNC"
+            );
+            let payload = serde_json::json!({
+                "type": "RESYNC",
+                "couple_id": couple_id,
+                "skipped": skipped,
+            });
+            Some(Ok(Event::default().event("RESYNC").data(payload.to_string())))
+        }
+    });
 
     let sse = Sse::new(stream).keep_alive(KeepAlive::default());
     Ok(sse.into_response())

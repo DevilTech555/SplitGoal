@@ -28,5 +28,4 @@ ALTER TABLE point_transactions ADD COLUMN seq BIGINT GENERATED ALWAYS AS IDENTIT
 UPDATE task_instances i
    SET points_awarded = 0
  WHERE i.points_awarded <> 0
-   AND i.status IN ('PENDING', 'PARTIAL')
-   AND NOT EXISTS (SELECT 1 FROM task_completions c WHERE c.instance_id = i.id);
+   AND i.status IN ('PENDING', 'PARTIAL');

@@ -81,11 +81,18 @@ class SplitGoalEventStream(private val api: SplitGoalApi) {
             // a real bug and not a style one.
             if (failure is CancellationException) throw failure
 
-            delay(backoffFor(attempt))
-            // Every end of an attempt is followed by a pause, clean or not: the backend has
-            // no idle timeout worth speaking of, so a stream that returns at all is a
-            // stream worth re-opening. What the pause is *worth* is the counter's business.
-            if (frames == 0) attempt += 1
+            // Stop retrying on terminal auth/couple HTTP responses rather than looping forever.
+            if (failure is ApiException.Http && failure.statusCode in TERMINAL_STATUS_CODES) {
+                return@launch
+            }
+
+            if (frames > 0) {
+                attempt = 0
+            } else {
+                attempt += 1
+            }
+
+            delay(backoffFor(if (frames > 0) 0 else attempt - 1))
         }
     }
 
@@ -98,6 +105,8 @@ class SplitGoalEventStream(private val api: SplitGoalApi) {
          * dropped frame costs is one re-fetch the subscriber would have done anyway.
          */
         private const val BUFFER = 16
+
+        private val TERMINAL_STATUS_CODES = setOf(401, 403, 404)
     }
 }
 

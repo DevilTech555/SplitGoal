@@ -168,7 +168,7 @@ class DailyQuestsViewModel(
     fun check(task: DailyTask) {
         if (task.instanceId in inFlight) return
         inFlight += task.instanceId
-        val before = _today.value.payloadOr(baseline.get())
+        val beforeRow = _today.value.payloadOr(baseline.get()).tasks.firstOrNull { it.instanceId == task.instanceId } ?: task
         applyOptimistic(task)
 
         viewModelScope.launch {
@@ -183,7 +183,10 @@ class DailyQuestsViewModel(
             if (outcome != null) {
                 applyConfirmed(task, outcome)
             } else {
-                _today.value = UiState.Failed(result.error!!, restore = before)
+                // Roll back only the targeted row so concurrent updates to other tasks are preserved.
+                val latest = _today.value.payloadOr(baseline.get())
+                val rolledBack = latest.replace(task.instanceId) { beforeRow }
+                _today.value = UiState.Failed(result.error!!, restore = rolledBack)
                 _notices.emit(result.error.why())
             }
         }
@@ -200,30 +203,48 @@ class DailyQuestsViewModel(
     fun uncheck(task: DailyTask) {
         if (task.instanceId in inFlight) return
         inFlight += task.instanceId
-        val before = _today.value.payloadOr(baseline.get())
+        val beforeRow = _today.value.payloadOr(baseline.get()).tasks.firstOrNull { it.instanceId == task.instanceId } ?: task
 
         viewModelScope.launch {
             val result = tryApi { api.uncheckInstance(task.instanceId) }
             inFlight -= task.instanceId
             if (result.error == null) {
-                val next = before.replace(task.instanceId) {
-                    it.copy(status = InstanceStatus.PENDING, pointsAwarded = 0, completedAt = null)
+                // Update only the targeted row in the latest list to avoid clobbering concurrent updates.
+                val latest = _today.value.payloadOr(baseline.get())
+                val next = latest.replace(task.instanceId) { row ->
+                    if (row.taskType == TaskType.DUO && row.status == InstanceStatus.COMPLETED) {
+                        row.copy(
+                            status = InstanceStatus.PARTIAL,
+                            completedCount = 1,
+                            pointsAwarded = 0,
+                            completedAt = null,
+                        )
+                    } else {
+                        row.copy(
+                            status = InstanceStatus.PENDING,
+                            completedCount = 0,
+                            pointsAwarded = 0,
+                            completedAt = null,
+                        )
+                    }
                 }
                 _today.value = UiState.Loaded(next)
                 baseline.set(next)
             } else {
+                val latest = _today.value.payloadOr(baseline.get())
+                val rolledBack = latest.replace(task.instanceId) { beforeRow }
                 // No `!!` on either line. `if (result.error == null)` has already narrowed
                 // it in the else branch, and a val's smart cast survives to the next line.
-                _today.value = UiState.Failed(result.error, restore = before)
+                _today.value = UiState.Failed(result.error, restore = rolledBack)
                 _notices.emit(result.error.why())
             }
         }
     }
 
     /**
-     * REQ-008. The 429's message *is* the payload — it says how long until the nudge is
-     * allowed again — so a rate limit is surfaced through the same Snackbar as a real
-     * failure rather than being swallowed.
+     * REQ-008. The `409 NUDGE_TOO_SOON` cooldown response carries the retry explanation in its
+     * message, so it is surfaced through the same Snackbar as any other failure rather than
+     * being swallowed.
      */
     fun nudge(task: DailyTask) {
         if (task.instanceId in inFlight) return
@@ -311,6 +332,10 @@ class DailyQuestsViewModel(
                 override fun onNudge(event: ServerEvent.PartnerNudge) {
                     _notices.tryEmit(nudgeText(event))
                     loadToday()
+                }
+
+                override fun onResync(event: ServerEvent.Resync) {
+                    refresh()
                 }
             },
         )
@@ -422,10 +447,19 @@ class DailyQuestsViewModel(
         _today.value = UiState.Loaded(
             current.replace(task.instanceId) { row ->
                 if (row.taskType == TaskType.DUO) {
-                    // A duo task cannot be completed by one person. `PARTIAL (1/2)` is what
-                    // REQ-003 says it becomes, and guessing `COMPLETED` here would light up
-                    // 1.5× points the couple has not earned.
-                    row.copy(status = InstanceStatus.PARTIAL, completedCount = 1)
+                    if (row.status == InstanceStatus.PARTIAL) {
+                        // Second partner completing a PARTIAL duo task moves it to COMPLETED (2/2).
+                        row.copy(
+                            status = InstanceStatus.COMPLETED,
+                            completedCount = 2,
+                            pointsAwarded = row.pointsToAward,
+                        )
+                    } else {
+                        // A duo task cannot be completed by one person. `PARTIAL (1/2)` is what
+                        // REQ-003 says it becomes, and guessing `COMPLETED` here would light up
+                        // 1.5× points the couple has not earned.
+                        row.copy(status = InstanceStatus.PARTIAL, completedCount = 1)
+                    }
                 } else {
                     row.copy(status = InstanceStatus.COMPLETED, pointsAwarded = row.basePoints)
                 }
@@ -494,7 +528,7 @@ data class NewQuestDraft(
     val title: String = "",
     val taskType: TaskType = TaskType.SOLO,
     val recurrenceType: RecurrenceType = RecurrenceType.DAILY,
-    /** REQ-004's weekdays, `0..6` with Sunday first. Only read when [recurrenceType] is `WEEKLY`. */
+    /** REQ-004's weekdays, `0 = Monday .. 6 = Sunday` (matching backend `iso_weekday`). Only read when [recurrenceType] is `WEEKLY`. */
     val recurrenceDays: List<Int> = listOf(0, 1, 2, 3, 4),
     val basePoints: Int = 10,
     val busy: Boolean = false,

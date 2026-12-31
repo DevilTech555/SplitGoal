@@ -43,32 +43,75 @@ pub async fn create_couple(
     invite_ttl_hours: i64,
     default_timezone: &str,
 ) -> Result<PairingView, ApiError> {
+    const MAX_CODE_ATTEMPTS: usize = 5;
     let tz = resolve_timezone(conn, timezone, default_timezone).await?;
-    let code = unique_invite_code(conn).await?;
 
-    let mut tx = conn.begin().await?;
+    for attempt in 0..MAX_CODE_ATTEMPTS {
+        let code = unique_invite_code(conn).await?;
 
-    let couple = sqlx::query_as::<_, CoupleRow>(
-        r#"
-        INSERT INTO couples (name, invite_code, invite_expires_at, timezone, status)
-        VALUES ($1, $2, now() + ($3 || ' hours')::INTERVAL, $4, 'PENDING')
-        RETURNING id, name, invite_code, invite_expires_at, timezone, couple_xp,
-                  current_streak, longest_streak, streak_freezes_available, streak_freezes_spent, status, created_at
-        "#,
-    )
-    .bind(name)
-    .bind(&code)
-    .bind(invite_ttl_hours)
-    .bind(&tz)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(ApiError::from_pg)?;
+        let mut tx = conn.begin().await?;
 
-    add_member(&mut *tx, couple.id, creator_id, MemberRole::Creator).await?;
+        // Reject creators already belonging to any PENDING or ACTIVE couple.
+        let existing_couple = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT m.couple_id
+              FROM couple_members m
+              JOIN couples c ON c.id = m.couple_id
+             WHERE m.user_id = $1
+               AND c.status IN ('PENDING', 'ACTIVE')
+             LIMIT 1
+            "#,
+        )
+        .bind(creator_id)
+        .fetch_optional(&mut *tx)
+        .await?;
 
-    tx.commit().await?;
+        if let Some(other) = existing_couple {
+            return Err(ApiError::conflict(
+                "ALREADY_IN_COUPLE",
+                format!("You are already a member of another couple ({other})"),
+            ));
+        }
 
-    Ok(view(conn, couple).await?)
+        let insert = sqlx::query_as::<_, CoupleRow>(
+            r#"
+            INSERT INTO couples (name, invite_code, invite_expires_at, timezone, status)
+            VALUES ($1, $2, now() + ($3 || ' hours')::INTERVAL, $4, 'PENDING')
+            RETURNING id, name, invite_code, invite_expires_at, timezone, couple_xp,
+                      current_streak, longest_streak, streak_freezes_available, streak_freezes_spent, status, created_at
+            "#,
+        )
+        .bind(name)
+        .bind(&code)
+        .bind(invite_ttl_hours)
+        .bind(&tz)
+        .fetch_one(&mut *tx)
+        .await;
+
+        let couple = match insert {
+            Ok(c) => c,
+            Err(sqlx::Error::Database(ref d))
+                if d.code().as_deref() == Some("23505")
+                    && d.constraint().is_some_and(|c| c.contains("invite_code"))
+                    && attempt + 1 < MAX_CODE_ATTEMPTS =>
+            {
+                let _ = tx.rollback().await;
+                continue;
+            }
+            Err(e) => return Err(ApiError::from_pg(e)),
+        };
+
+        add_member(&mut *tx, couple.id, creator_id, MemberRole::Creator).await?;
+
+        tx.commit().await?;
+
+        return Ok(view(conn, couple).await?);
+    }
+
+    Err(ApiError::internal(
+        "CODE_EXHAUSTED",
+        "Could not allocate a unique invite code after retries",
+    ))
 }
 
 /// `POST /v1/couples/join` — consume a code.

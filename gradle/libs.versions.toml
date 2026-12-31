@@ -1,3 +1,67 @@
+# Dependency version catalog for SplitGoal (:shared and :composeApp).
+#
+# Version compatibility note:
+# This catalog pins a coherent Kotlin 2.1.20 / AGP 8.9.1 / CMP 1.8.0 set paired with
+# Gradle 8.11.1 in gradle/wrapper/gradle-wrapper.properties.
+# Note that gradle.properties carries AGP 9.0 opt-out flags (`android.builtInKotlin=false`
+# and `android.newDsl=false`) and TabBar.kt references CMP 1.13.0; if upgrading to
+# AGP 9.x / CMP 1.13.0 / Kotlin 2.3.x, bump those versions and gradle-wrapper.properties
+# together so the plugins remain mutually compatible.
+#
+# Android SDK note:
+# Locally installed SDK platforms include android-35, android-36, and android-37.0.
+# Both :shared and :composeApp compile against `compileSdkPlatform` so they never
+# diverge across platform packages.
+
+[versions]
+# 37, not 35: the AuthService SDK AARs require compileSdk 37. Spelled "android-37"
+# because AGP 8.9.1 rejects the SDK's "android-37.0" minor-version dir name; a
+# symlink platforms/android-37 -> android-37.0 bridges the two.
+compileSdkPlatform = "android-37"
+# 30, not 26: the AuthService SDK AARs declare minSdk 30 and the manifest merger
+# fails the build below that.
+minSdk = "30"
+targetSdk = "35"
+
+# 2.3.21 / 1.10.3 / 3.4.3 / 1.11.0: aligned with the AuthService SDK AARs
+# (built in Android StudioProjects/AuthService). The SDK's AuthTheme calls
+# lightColorScheme with the CMP 1.10.3 signature; an older material3 here is a
+# runtime NoSuchMethodError. AAR metadata is 2.3.0, so Kotlin must be >= 2.3.
+kotlin = "2.3.21"
+agp = "8.9.1"
+compose = "1.10.3"
+
+ktor = "3.4.3"
+kotlinx-serialization = "1.11.0"
+kotlinx-coroutines = "1.10.2"
+kotlinx-datetime = "0.7.1"
+koin = "4.0.2"
+
+lifecycle = "2.8.4"
+navigation = "2.8.0-alpha12"
+
+androidx-activity-compose = "1.10.1"
+# 1.1.0-alpha03+ provides MasterKey (1.0.0 only shipped MasterKeys).
+androidx-security-crypto = "1.1.0-alpha06"
+
+[libraries]
+# Ktor HTTP client
+ktor-client-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" }
+ktor-client-content-negotiation = { module = "io.ktor:ktor-client-content-negotiation", version.ref = "ktor" }
+ktor-serialization-kotlinx-json = { module = "io.ktor:ktor-serialization-kotlinx-json", version.ref = "ktor" }
+ktor-client-okhttp = { module = "io.ktor:ktor-client-okhttp", version.ref = "ktor" }
+ktor-client-darwin = { module = "io.ktor:ktor-client-darwin", version.ref = "ktor" }
+ktor-client-mock = { module = "io.ktor:ktor-client-mock", version.ref = "ktor" }
+
+# Kotlinx
+kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinx-serialization" }
+kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "kotlinx-coroutines" }
+kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "kotlinx-coroutines" }
+kotlinx-datetime = { module = "org.jetbrains.kotlinx:kotlinx-datetime", version.ref = "kotlinx-datetime" }
+
+# Koin DI
+koin-core = { module = "io.insert-koin:koin-core", version.ref = "koin" }
+koin-android = { module = "io.insert-koin:koin-android", version.ref = "koin" }
 koin-compose = { module = "io.insert-koin:koin-compose", version.ref = "koin" }
 koin-compose-viewmodel = { module = "io.insert-koin:koin-compose-viewmodel", version.ref = "koin" }
 
@@ -10,5 +74,21 @@ lifecycle-viewmodel-compose = { module = "org.jetbrains.androidx.lifecycle:lifec
 
 navigation-compose = { module = "org.jetbrains.androidx.navigation:navigation-compose", version.ref = "navigation" }
 
+# AndroidX
+androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "androidx-activity-compose" }
+androidx-security-crypto = { module = "androidx.security:security-crypto", version.ref = "androidx-security-crypto" }
+
+# Testing
+kotlin-test = { module = "org.jetbrains.kotlin:kotlin-test", version.ref = "kotlin" }
+
 # Compose artifacts are *not* on Maven Central — org.jetbrains.compose.* 404s
 # there and resolves only from the Space repo declared in settings.gradle.kts.
+
+[plugins]
+kotlinMultiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
+kotlinAndroid = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlinSerialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
+composeMultiplatform = { id = "org.jetbrains.compose", version.ref = "compose" }
+composeCompiler = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+androidApplication = { id = "com.android.application", version.ref = "agp" }
+androidLibrary = { id = "com.android.library", version.ref = "agp" }

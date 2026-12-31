@@ -1,14 +1,35 @@
 package com.splitgoal.shared.auth
 
+import kotlinx.cinterop.COpaquePointer
+import kotlinx.cinterop.COpaquePointerVar
 import kotlinx.cinterop.ExperimentalForeignApi
-import kotlinx.cinterop.*
+import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.alloc
+import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.ptr
+import kotlinx.cinterop.set
+import kotlinx.cinterop.usePinned
+import kotlinx.cinterop.value
+import platform.CoreFoundation.CFDictionaryCreate
 import platform.CoreFoundation.CFDictionaryRef
-import platform.Foundation.*
+import platform.CoreFoundation.CFRelease
+import platform.CoreFoundation.kCFBooleanTrue
+import platform.CoreFoundation.kCFTypeDictionaryKeyCallBacks
+import platform.CoreFoundation.kCFTypeDictionaryValueCallBacks
+import platform.Foundation.CFBridgingRelease
+import platform.Foundation.CFBridgingRetain
+import platform.Foundation.NSData
+import platform.Foundation.create
 import platform.Security.SecItemAdd
 import platform.Security.SecItemCopyMatching
 import platform.Security.SecItemDelete
+import platform.Security.SecItemUpdate
 import platform.Security.errSecDuplicateItem
+import platform.Security.errSecItemNotFound
 import platform.Security.errSecSuccess
+import platform.Security.kSecAttrAccessible
+import platform.Security.kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 import platform.Security.kSecAttrAccount
 import platform.Security.kSecAttrService
 import platform.Security.kSecClass
@@ -17,98 +38,136 @@ import platform.Security.kSecMatchLimit
 import platform.Security.kSecMatchLimitOne
 import platform.Security.kSecReturnData
 import platform.Security.kSecValueData
+import platform.posix.memcpy
 
 /**
  * The token's home on iOS: the keychain, as a generic password item.
  *
- * The keychain and not `UserDefaults`, which is the wrong store for a bearer
- * credential in two ways: it is not encrypted at rest, and it is included in an
- * unencrypted iCloud/iTunes backup, so a token would leave the device in a file the
- * user can read on a laptop. The keychain survives a reinstall too, which is a
- * feature for a session and a wart for a test — [clear] is the only way out.
- *
- * No arguments, because the keychain needs none: the item is found by service and
- * account, both constants here. Android's needs a [android.content.Context], which
- * is why [KeyValueStore] is an interface and not an `expect class`.
- *
- * The imports are package-cased, not package-lowercased, and that is worth stating
- * because every one of these lines was wrong in the same way: the packages are
- * `platform.Foundation`, `platform.Security` and `platform.CoreFoundation`, with the
- * framework's own capitalisation, and `platform.security` is an unresolved reference
- * rather than a near miss. Kotlin package names are case-sensitive and ObjC
- * frameworks are imported under their ObjC names.
- *
- * `CFDictionaryRef` is in `platform.CoreFoundation` and not in `platform.Security`,
- * which is where every symbol used *with* it lives.
+ * Uses `CFDictionaryCreate` inside `memScoped` instead of casting Kotlin `Map`s,
+ * sets `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, keeps lookup-only keys
+ * (`kSecMatchLimit`, `kSecReturnData`) out of `SecItemAdd`/`SecItemUpdate`, releases
+ * retained CoreFoundation references via `CFRelease` / `CFBridgingRelease`, and falls
+ * back to `SecItemUpdate` on `errSecDuplicateItem` so new tokens are never dropped.
  */
 @OptIn(ExperimentalForeignApi::class)
 class KeychainKeyValueStore : KeyValueStore {
 
-    override fun read(): String? = memScoped {
-        // `SecItemCopyMatching`'s result argument is an out-pointer, so the slot is
-        // allocated on the stack and read after the call returns.
-        val result = alloc<COpaquePointerVar>()
-        val status = SecItemCopyMatching(query() as CFDictionaryRef, result.ptr)
+    override fun read(): String? = withBaseQuery { base ->
+        memScoped {
+            val result = alloc<COpaquePointerVar>()
+            val queryEntries = base + listOf(
+                kSecMatchLimit to kSecMatchLimitOne,
+                kSecReturnData to kCFBooleanTrue,
+            )
+            val status = withCFDictionary(queryEntries) { dict ->
+                SecItemCopyMatching(dict, result.ptr)
+            }
+            if (status != errSecSuccess) return@memScoped null
 
-        // A miss is not an error worth surfacing: "no token stored" is the signed-out
-        // state, and the keychain reports it as a status code, not a nil.
-        if (status != errSecSuccess) return@memScoped null
+            val cfRef = result.value ?: return@memScoped null
+            // Transfer ownership of the +1 retained CFDataRef returned by SecItemCopyMatching.
+            val data = CFBridgingRelease(cfRef) as? NSData ?: return@memScoped null
+            val length = data.length.toInt()
+            if (length == 0) return@memScoped null
+            val src = data.bytes ?: return@memScoped null
 
-        val data = result.value as? NSData ?: return@memScoped null
-        val length = data.length.toInt()
-        if (length == 0) return@memScoped null
-
-        val bytes = ByteArray(length)
-        bytes.usePinned { pinned -> data.getBytes(pinned.addressOf(0)) }
-        bytes.decodeToString()
+            val bytes = ByteArray(length)
+            bytes.usePinned { pinned ->
+                memcpy(pinned.addressOf(0), src, data.length)
+            }
+            bytes.decodeToString()
+        }
     }
 
     override fun write(value: String) {
-        // Delete then add rather than SecItemUpdate: the item may or may not exist,
-        // and a delete-then-add is two calls whose order is forced, against an update
-        // that fails on the first write and has to fall back anyway.
         val bytes = value.encodeToByteArray()
-        // The bytes overload wants a CPointer and a length, not a ByteArray, so the
-        // array is pinned for the duration of the call. The NSData outlives that pin
-        // because `+dataWithBytes:length:` copies into its own storage — the
-        // no-copy variant is a different initializer, and `freeWhenDone` is the
-        // third overload that would have wanted the pin to outlive it.
         val data = bytes.usePinned { pinned ->
-            NSData.create(pinned.addressOf(0), bytes.size.toULong())
+            NSData.create(bytes = pinned.addressOf(0), length = bytes.size.toULong())
         }
+        val dataRef = CFBridgingRetain(data)
+        try {
+            withBaseQuery { base ->
+                val valueAttrs = listOf(
+                    kSecValueData to dataRef,
+                    kSecAttrAccessible to kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                )
+                val addStatus = withCFDictionary(base + valueAttrs) { dict ->
+                    SecItemAdd(dict, null)
+                }
+                when (addStatus) {
+                    errSecSuccess -> Unit
+                    errSecDuplicateItem -> {
+                        val updateStatus = withCFDictionary(base) { queryDict ->
+                            withCFDictionary(valueAttrs) { attrsDict ->
+                                SecItemUpdate(queryDict, attrsDict)
+                            }
+                        }
+                        if (updateStatus != errSecSuccess) {
+                            error("keychain update failed with status $updateStatus")
+                        }
+                    }
 
-        SecItemDelete(query() as CFDictionaryRef)
-
-        val addQuery = query() + mapOf<Any?, Any?>(kSecValueData to data)
-        val status = SecItemAdd(addQuery as CFDictionaryRef, null)
-        // -25299 on the add would mean an item survived the delete, which cannot
-        // happen given the call above; tolerated rather than fatal, because a token
-        // that is already correct is not a failure.
-        if (status != errSecSuccess && status != errSecDuplicateItem) {
-            error("keychain write failed with status $status")
+                    else -> error("keychain write failed with status $addStatus")
+                }
+            }
+        } finally {
+            if (dataRef != null) CFRelease(dataRef)
         }
     }
 
     override fun clear() {
-        SecItemDelete(query() as CFDictionaryRef)
+        withBaseQuery { base ->
+            val status = withCFDictionary(base) { dict ->
+                SecItemDelete(dict)
+            }
+            if (status != errSecSuccess && status != errSecItemNotFound) {
+                error("keychain delete failed with status $status")
+            }
+        }
     }
 
-    /**
-     * The lookup query, and the one place the three calls agree on what identifies an
-     * item.
-     *
-     * `Any?` for both type parameters and not a star projection on the value: the
-     * write has to append a second entry to this map, and `Map<Any?, *>.plus(...)`
-     * cannot infer K and V through a star. `Any?` is also the shape the Security
-     * constants want, since `kSecClass` and friends are not one type.
-     */
-    private fun query(): Map<Any?, Any?> = mapOf(
-        kSecClass to kSecClassGenericPassword,
-        kSecAttrService to SERVICE,
-        kSecAttrAccount to SERVICE,
-        kSecMatchLimit to kSecMatchLimitOne,
-        kSecReturnData to true,
-    )
+    private inline fun <T> withBaseQuery(
+        block: (List<Pair<COpaquePointer?, COpaquePointer?>>) -> T,
+    ): T {
+        val serviceRef = CFBridgingRetain(SERVICE)
+        return try {
+            block(
+                listOf(
+                    kSecClass to kSecClassGenericPassword,
+                    kSecAttrService to serviceRef,
+                    kSecAttrAccount to serviceRef,
+                ),
+            )
+        } finally {
+            if (serviceRef != null) CFRelease(serviceRef)
+        }
+    }
+
+    private inline fun <T> withCFDictionary(
+        entries: List<Pair<COpaquePointer?, COpaquePointer?>>,
+        block: (CFDictionaryRef?) -> T,
+    ): T = memScoped {
+        val count = entries.size
+        val keys = allocArray<COpaquePointerVar>(count)
+        val values = allocArray<COpaquePointerVar>(count)
+        entries.forEachIndexed { index, (k, v) ->
+            keys[index] = k
+            values[index] = v
+        }
+        val dict = CFDictionaryCreate(
+            allocator = null,
+            keys = keys,
+            values = values,
+            numValues = count.toLong(),
+            keyCallBacks = kCFTypeDictionaryKeyCallBacks.ptr,
+            valueCallBacks = kCFTypeDictionaryValueCallBacks.ptr,
+        )
+        try {
+            block(dict)
+        } finally {
+            if (dict != null) CFRelease(dict)
+        }
+    }
 
     private companion object {
         const val SERVICE = "com.splitgoal.app.access_token"
@@ -121,11 +180,7 @@ fun keychainKeyValueStore(): KeyValueStore = KeychainKeyValueStore()
 /**
  * Unix seconds.
  *
- * `time(nil)` and not `NSDate().timeIntervalSince1970`: the former is one C call and
- * the latter allocates an object to read a value out of it.
- *
- * Opt-in for the same reason as everything above it: `platform.posix` is cinterop,
- * and `time` is the C function under its C name.
+ * `time(nil)` avoids allocating an `NSDate` object just to read the epoch clock.
  */
 @OptIn(ExperimentalForeignApi::class)
 actual fun currentEpochSeconds(): Long =

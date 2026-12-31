@@ -17,10 +17,9 @@
 //! template materializes for whatever date is asked, so a past date is only reachable
 //! through `materialize_for_date` directly.
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, Utc};
 use fixture::{couple_fixture, pool, require_db};
 use serde_json::{json, Value};
-use sqlx::Row;
 use uuid::Uuid;
 
 #[path = "support/fixture.rs"]
@@ -41,24 +40,24 @@ async fn a_month_comes_back_day_by_day() {
     let today = Utc::now().date_naive();
     let (year, month) = (today.year(), today.month());
 
-    let perfect = make_daily_trio(&fx, "Morning stretch").await;
+    let _perfect = make_daily_trio(&fx, "Morning stretch").await;
     let day_all = today - chrono::Duration::days(3);
     let day_some = today - chrono::Duration::days(2);
     let day_none = today - chrono::Duration::days(1);
 
     for when in [day_all, day_some, day_none] {
-        materialize_day(&url, couple, &when).await;
+        materialize_day(&url, couple, &when.format("%Y-%m-%d").to_string()).await;
     }
 
     // Three tasks on a day, all three checked. A SOLO at 10 points each.
-    let ids = instances_on(&url, couple, &day_all);
+    let ids = instances_on(&url, couple, day_all).await;
     assert_eq!(ids.len(), 3, "the materializer made a task per template: {ids:?}");
     for id in &ids {
         check(&fx, &fx.alice, id).await;
     }
 
     // One of three.
-    let mut ids = instances_on(&url, couple, &day_some);
+    let mut ids = instances_on(&url, couple, day_some).await;
     let first = ids.remove(0);
     check(&fx, &fx.alice, &first).await;
     ids.clear();
@@ -72,25 +71,28 @@ async fn a_month_comes_back_day_by_day() {
     assert_eq!(body["month"], format!("{year}-{month:02}"), "{body}");
 
     let days = body["days"].as_array().expect("days");
-    assert_eq!(days.len(), days_in_month(year, month), "every day of the month, in order");
+    assert_eq!(
+        days.len(),
+        days_in_month(year, month) as usize,
+        "every day of the month, in order"
+    );
 
-    let in_month = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
-    let day = |n: u32| &days[n - 1];
+    let day = |n: u32| &days[(n - 1) as usize];
     let dom = |d: NaiveDate| d.day();
 
     // A day with no rows at all is `NONE` with a zero ratio, not a division by zero
     // and not a miss.
     let empty = days
         .iter()
-        .find(|d| d["total_tasks"] == 0 && dom(d["date"].as_str().expect("date").parse().unwrap()) != dom(today))
+        .find(|d| {
+            d["total_tasks"] == 0
+                && dom(d["date"].as_str().expect("date").parse().unwrap()) != dom(today)
+        })
         .expect("a day nothing was materialized for");
     assert_eq!(empty["status"], "NONE", "an empty day: {empty}");
     assert_eq!(empty["completion_ratio"], 0.0, "{empty}");
     assert_eq!(empty["points_earned"], 0, "{empty}");
 
-    if dom(day_all) == today.day() - 0 && in_month <= day_all && day_all.month() == month {
-        // The scenario days only land in this month when today is the 4th or later.
-    }
     if day_all.month() == month {
         let all = day(dom(day_all));
         assert_eq!(all["status"], "PERFECT", "3 of 3: {all}");
@@ -104,7 +106,10 @@ async fn a_month_comes_back_day_by_day() {
         assert_eq!(some["status"], "PARTIAL", "1 of 3: {some}");
         assert_eq!(some["total_tasks"], 3, "{some}");
         assert_eq!(some["completed_tasks"], 1, "{some}");
-        assert!((some["completion_ratio"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-4, "{some}");
+        assert!(
+            (some["completion_ratio"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-4,
+            "{some}"
+        );
         assert_eq!(some["points_earned"], 10, "{some}");
     }
     if day_none.month() == month {
@@ -143,38 +148,43 @@ async fn a_future_day_with_tasks_is_never_missed() {
     let (year, month) = (next.year(), next.month());
     let on = NaiveDate::from_ymd_opt(year, month, 15).unwrap();
 
-    // A `ONE_OFF` dated in the future. The materializer's clause is
-    // `t.created_at::DATE = $2`, so moving `created_at` forward is what makes a
-    // template due on a day that has not happened.
+    // A `ONE_OFF` dated in the future. The materializer's clause compares
+    // `(t.created_at AT TIME ZONE c.timezone)::DATE = $2`, so moving `created_at`
+    // forward is what makes a template due on a day that has not happened.
     let (status, body) = fx
         .call(
             "POST",
             "/v1/tasks/templates",
             &fx.alice,
-            json!({"title": "Someday", "task_type": "SOLO", "assignee_mode": "EITHER",
-                   "recurrence_type": "ONE_OFF", "base_points": 10}),
+            json!({
+                "title": "Someday", "task_type": "SOLO", "assignee_mode": "EITHER",
+                "recurrence_type": "ONE_OFF", "base_points": 10
+            }),
         )
         .await;
     assert_eq!(status, 201, "template: {body}");
     let template = body["id"].as_str().expect("template id");
+    let on_str = on.format("%Y-%m-%d").to_string();
     sqlx::query("UPDATE task_templates SET created_at = $2::DATE + TIME '09:00' WHERE id = $1::UUID")
         .bind(template)
-        .bind(on.format("%Y-%m-%d").to_string())
+        .bind(&on_str)
         .execute(&pool(&url))
         .await
         .expect("forward-date");
-    materialize_day(&url, couple, &on.format("%Y-%m-%d").to_string()).await;
+    materialize_day(&url, couple, &on_str).await;
 
     let path = format!("/v1/calendar/summary?month={year}-{month:02}");
-    let (status, body) = fx.call("GET", &path, &fx.alice, &fx.alice, Value::Null).await;
     let (status, body) = fx.call("GET", &path, &fx.alice, Value::Null).await;
     assert_eq!(status, 200, "summary: {body}");
 
     let days = body["days"].as_array().expect("days");
     let day = &days[14];
-    assert_eq!(day["date"], on.format("%Y-%m-%d").to_string(), "{day}");
+    assert_eq!(day["date"], on_str, "{day}");
     assert_eq!(day["total_tasks"], 1, "the day has a task: {day}");
-    assert_eq!(day["status"], "NONE", "a future day with nothing done is not a miss: {day}");
+    assert_eq!(
+        day["status"], "NONE",
+        "a future day with nothing done is not a miss: {day}"
+    );
     assert_eq!(day["points_earned"], 0, "{day}");
 
     // ...and the whole month is `NONE`, because nothing in it has happened.
@@ -206,11 +216,19 @@ async fn the_month_query_is_a_range_scan_inside_fifty_ms() {
     let last = first + chrono::Duration::days(days_in_month(year, month) as i64 - 1);
 
     for offset in 0..28 {
-        materialize_day(&url, couple, &(first + chrono::Duration::days(offset)).format("%Y-%m-%d").to_string()).await;
+        let when = (first + chrono::Duration::days(offset))
+            .format("%Y-%m-%d")
+            .to_string();
+        materialize_day(&url, couple, &when).await;
     }
 
     let (status, body) = fx
-        .call("GET", &format!("/v1/calendar/summary?month={year}-{month:02}"), &fx.alice, Value::Null)
+        .call(
+            "GET",
+            &format!("/v1/calendar/summary?month={year}-{month:02}"),
+            &fx.alice,
+            Value::Null,
+        )
         .await;
     assert_eq!(status, 200, "warm-up: {body}");
 
@@ -219,8 +237,9 @@ async fn the_month_query_is_a_range_scan_inside_fifty_ms() {
     for _ in 0..5 {
         let mut conn = pool(&url).acquire().await.expect("conn");
         let started = std::time::Instant::now();
-        let summary =
-            server::services::calendar::month_summary(&mut *conn, couple, year, month).await.expect("summary");
+        let summary = server::services::calendar::month_summary(&mut *conn, couple, year, month)
+            .await
+            .expect("summary");
         slowest = slowest.max(started.elapsed());
         assert_eq!(summary.days.len(), days_in_month(year, month) as usize);
     }
@@ -239,9 +258,18 @@ async fn the_month_query_is_a_range_scan_inside_fifty_ms() {
     );
 
     let mut conn = pool(&url).acquire().await.expect("conn");
-    sqlx::query("SET enable_seqscan = off").execute(&mut *conn).await.expect("set");
-    let plan: (String,) = sqlx::query_as(&explain).fetch_one(&mut *conn).await.expect("explain");
-    sqlx::query("SET enable_seqscan = on").execute(&mut *conn).await.expect("reset");
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *conn)
+        .await
+        .expect("set");
+    let plan: (String,) = sqlx::query_as(&explain)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("explain");
+    sqlx::query("SET enable_seqscan = on")
+        .execute(&mut *conn)
+        .await
+        .expect("reset");
     assert!(
         plan.0.contains("idx_instances_couple_date"),
         "the predicate is not served by the index:\n{}",
@@ -257,9 +285,14 @@ async fn a_malformed_month_is_a_400() {
     let url = require_db("a_malformed_month_is_a_400").await;
     let fx = couple_fixture(&url, "calendar_bad").await;
 
-    for raw in ["banana", "2026-13", "2026-00", "2026"] {
+    for raw in ["banana", "2026-13", "2026-00", "2026", "2026-05-foo"] {
         let (status, body) = fx
-            .call("GET", &format!("/v1/calendar/summary?month={raw}"), &fx.alice, Value::Null)
+            .call(
+                "GET",
+                &format!("/v1/calendar/summary?month={raw}"),
+                &fx.alice,
+                Value::Null,
+            )
             .await;
         assert_eq!(status, 400, "`{raw}`: {body}");
         assert_eq!(body["error"]["code"], "INVALID_MONTH", "`{raw}`: {body}");
@@ -271,9 +304,9 @@ async fn a_malformed_month_is_a_400() {
 // ----------------------------------------------------------------- helpers ----
 
 fn days_in_month(year: i32, month: u32) -> u32 {
-    NaiveDate::from_ymd_opt(year, month, 1)
-        .unwrap()
-        .days_in_month()
+    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+    let next = month_after(first);
+    (next - first).num_days() as u32
 }
 
 fn month_after(d: NaiveDate) -> NaiveDate {
@@ -293,8 +326,10 @@ async fn make_daily_trio(fx: &fixture::Fixture, title: &str) -> Vec<String> {
                 "POST",
                 "/v1/tasks/templates",
                 &fx.alice,
-                json!({"title": format!("{title} {n}"), "task_type": "SOLO", "assignee_mode": "EITHER",
-                       "recurrence_type": "DAILY", "base_points": 10}),
+                json!({
+                    "title": format!("{title} {n}"), "task_type": "SOLO", "assignee_mode": "EITHER",
+                    "recurrence_type": "DAILY", "base_points": 10
+                }),
             )
             .await;
         assert_eq!(status, 201, "template {n}: {body}");
@@ -305,7 +340,12 @@ async fn make_daily_trio(fx: &fixture::Fixture, title: &str) -> Vec<String> {
 
 async fn check(fx: &fixture::Fixture, who: &fixture::User, instance: &str) {
     let (status, body) = fx
-        .call("POST", &format!("/v1/tasks/instances/{instance}/check"), who, json!({}))
+        .call(
+            "POST",
+            &format!("/v1/tasks/instances/{instance}/check"),
+            who,
+            json!({}),
+        )
         .await;
     assert!(matches!(status, 200 | 201), "check {}: {body}", who.id);
 }
@@ -313,18 +353,19 @@ async fn check(fx: &fixture::Fixture, who: &fixture::User, instance: &str) {
 async fn materialize_day(url: &str, couple: Uuid, when: &str) {
     let mut conn = pool(url).acquire().await.expect("conn");
     let date = NaiveDate::parse_from_str(when, "%Y-%m-%d").expect("date");
-    server::services::tasks::materialize_for_date(&mut *conn, couple, date).await.expect("materialize");
+    server::services::tasks::materialize_for_date(&mut *conn, couple, date)
+        .await
+        .expect("materialize");
 }
 
-fn instances_on(url: &str, couple: Uuid, when: NaiveDate) -> Vec<String> {
-    let conn = futures::executor::block_on(pool(url).acquire()).expect("conn");
-    futures::executor::block_on(
-        sqlx::query_scalar::<_, String>(
-            "SELECT id::TEXT FROM task_instances WHERE couple_id = $1 AND scheduled_date = $2::DATE ORDER BY id",
-        )
-        .bind(couple)
-        .bind(when)
-        .fetch_all(&mut *conn),
+async fn instances_on(url: &str, couple: Uuid, when: NaiveDate) -> Vec<String> {
+    let mut conn = pool(url).acquire().await.expect("conn");
+    sqlx::query_scalar::<_, String>(
+        "SELECT id::TEXT FROM task_instances WHERE couple_id = $1 AND scheduled_date = $2::DATE ORDER BY id",
     )
+    .bind(couple)
+    .bind(when)
+    .fetch_all(&mut *conn)
+    .await
     .expect("instances")
 }

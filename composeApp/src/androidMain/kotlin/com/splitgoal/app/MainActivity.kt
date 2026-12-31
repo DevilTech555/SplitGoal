@@ -1,9 +1,11 @@
 package com.splitgoal.app
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import com.splitgoal.app.features.auth_gate.setAuthTokenOverride
 
 /**
  * The one Activity.
@@ -22,6 +24,20 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        setContent { App() }
+        applyDebugAuthToken(intent)
+        setContent { SplitGoalRoot() }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        applyDebugAuthToken(intent)
+    }
+
+    private fun applyDebugAuthToken(intent: Intent?) {
+        if (BuildConfig.DEBUG) {
+            intent?.getStringExtra("auth_token")?.takeIf { it.isNotBlank() }?.let {
+                setAuthTokenOverride(it)
+            }
+        }
     }
 }

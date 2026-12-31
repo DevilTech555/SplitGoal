@@ -226,16 +226,25 @@ pub struct NudgeRow {
 
 // ----------------------------------------------------------------- dtos ------
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// `POST /v1/users/sync` — idempotent upsert of the caller's own profile. The id
 /// comes from the token's `sub`, never from the body (CON-001).
 #[derive(Debug, Clone, Deserialize)]
 pub struct SyncUserRequest {
     pub display_name: String,
-    #[serde(default)]
-    pub avatar_url: Option<String>,
-    /// FCM or APNs device token; `null` clears it.
-    #[serde(default)]
-    pub push_token: Option<String>,
+    /// `None` = omitted (preserve existing); `Some(None)` = explicit `null` (clear).
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub avatar_url: Option<Option<String>>,
+    /// FCM or APNs device token; explicit `null` clears it, omitted preserves it.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub push_token: Option<Option<String>>,
     /// IANA zone, adopted as the couple's default on first pairing.
     #[serde(default)]
     pub timezone: Option<String>,

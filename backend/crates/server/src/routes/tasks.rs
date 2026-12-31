@@ -66,6 +66,8 @@ pub async fn create_template(
     Ok((StatusCode::CREATED, Json(TemplateDto::from_row(&row))))
 }
 
+/// Partial patch for a task template. Omitted and `null` optional fields are
+/// treated identically (the existing column value is preserved via `COALESCE`).
 pub async fn update_template(
     State(state): State<AppState>,
     user: AuthUser,
@@ -74,6 +76,23 @@ pub async fn update_template(
 ) -> Result<Json<TemplateDto>, ApiError> {
     let template_id = parse_uuid(&id)?;
     let mut conn = state.pool.acquire().await?;
+
+    let trimmed_title = match body.title.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::unprocessable("INVALID_TITLE", "title must not be empty"));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    if let Some(pts) = body.base_points {
+        if pts <= 0 {
+            return Err(ApiError::unprocessable("INVALID_POINTS", "base_points must be greater than 0"));
+        }
+    }
 
     let existing = sqlx::query_as::<_, TaskTemplateRow>(
         "SELECT id, couple_id, created_by, title, description, task_type, assignee_mode, assigned_user_id, recurrence_type, recurrence_days, base_points, is_active, created_at FROM task_templates WHERE id = $1",
@@ -121,7 +140,7 @@ pub async fn update_template(
         "#,
     )
     .bind(template_id)
-    .bind(body.title.as_deref())
+    .bind(trimmed_title)
     .bind(body.description.as_deref())
     .bind(body.task_type)
     .bind(body.assignee_mode)
@@ -243,8 +262,8 @@ pub async fn daily(
                         .filter_map(|c| {
                             Some(CompletionDto {
                                 user_id: c["user_id"].as_str()?.parse().ok()?,
-                                proof_note: None,
-                                proof_image_url: None,
+                                proof_note: c["proof_note"].as_str().map(str::to_string),
+                                proof_image_url: c["proof_image_url"].as_str().map(str::to_string),
                                 completed_at: c["completed_at"].as_str()?.parse().ok()?,
                             })
                         })
@@ -299,6 +318,12 @@ pub async fn check(
     let view = pairing::couple_for_user(&mut *conn, user.user_id)
         .await?
         .ok_or_else(|| ApiError::not_found("NO_COUPLE", "You are not in a couple yet"))?;
+
+    // CON-004: `idempotency_key` is validated as a UUID by serde on deserialization;
+    // check-off itself is already idempotent via `UNIQUE(instance_id, user_id)`.
+    if let Some(key) = body.idempotency_key {
+        tracing::debug!(instance_id = %instance_id, idempotency_key = %key, "check-off with idempotency key");
+    }
 
     let outcome = tasks::check_off(
         &mut *conn,
@@ -377,9 +402,14 @@ pub async fn check(
     // check-off.
     let mut json = json;
     if !matches!(outcome, CheckOutcome::AlreadyComplete) {
-        if let Ok((current, longest)) = streaks::recalculate(&mut *conn, view.couple.id, streak_window_days()).await {
-            json["current_streak"] = serde_json::json!(current);
-            json["longest_streak"] = serde_json::json!(longest);
+        match streaks::recalculate(&mut *conn, view.couple.id, streak_window_days()).await {
+            Ok((current, longest)) => {
+                json["current_streak"] = serde_json::json!(current);
+                json["longest_streak"] = serde_json::json!(longest);
+            }
+            Err(e) => {
+                tracing::warn!(couple_id = %view.couple.id, error = %e, "best-effort streak recalculation failed after check");
+            }
         }
     }
 
@@ -407,34 +437,39 @@ pub async fn uncheck(
         .await?
         .ok_or_else(|| ApiError::not_found("NO_COUPLE", "You are not in a couple yet"))?;
 
-    tasks::uncheck(&mut *conn, &state, instance_id, user.user_id).await?;
+    let new_status = tasks::uncheck(&mut *conn, &state, instance_id, user.user_id).await?;
+    let status_label = new_status.label();
 
     // An uncheck is the same instance moving, so it is the same event with a
     // different status — the four event types are the plan's, and `status` is
     // already the field that distinguishes them. Without this a partner watching a
     // duo go 2/2 -> 1/2 would keep seeing a completed task until they left the
     // screen, because nothing else on the wire says otherwise.
-    //
-    // Unconditional rather than only when the removal happened: a no-op uncheck
-    // costs one broadcast with no subscribers in the common case, and a conditional
-    // would need `uncheck` to return whether it wrote.
     state.events.publish(crate::events::ServerEvent::TaskChecked {
         couple_id: view.couple.id,
         instance_id,
         user_id: user.user_id,
-        status: Some("PENDING".into()),
+        status: Some(status_label.into()),
     });
 
     // An uncheck can take a day from counted to not-counted, so it is a rollover
-    // too — the same best-effort reasoning as in `check`.
-    let (current, longest) = streaks::recalculate(&mut *conn, view.couple.id, streak_window_days()).await?;
-
-    Ok(Json(serde_json::json!({
+    // too — best-effort like `check()` so a streak write error cannot fail a
+    // committed uncheck.
+    let mut json = serde_json::json!({
         "instance_id": instance_id,
-        "status": "PENDING",
-        "current_streak": current,
-        "longest_streak": longest,
-    })))
+        "status": status_label,
+    });
+    match streaks::recalculate(&mut *conn, view.couple.id, streak_window_days()).await {
+        Ok((current, longest)) => {
+            json["current_streak"] = serde_json::json!(current);
+            json["longest_streak"] = serde_json::json!(longest);
+        }
+        Err(e) => {
+            tracing::warn!(couple_id = %view.couple.id, error = %e, "best-effort streak recalculation failed after uncheck");
+        }
+    }
+
+    Ok(Json(json))
 }
 
 pub async fn nudge(

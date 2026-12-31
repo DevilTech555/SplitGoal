@@ -163,20 +163,31 @@ fun StreakFreezeDto.map(): StreakFreezePurchase = StreakFreezePurchase(
  * `YYYY-MM-DD` → [LocalDate], and a parse failure degrades to the 1st of the
  * month rather than throwing.
  *
- * The server only ever writes `%Y-%m-%d`, but a single unparseable cell would take
- * out an entire month of history for one bad row, and the calendar grid is indexed
- * by day-of-month — so the 1st is the cheapest value that keeps the grid shaped.
+ * Years outside `1970..9999` (matching the backend's calendar validation) or
+ * non-four-digit year segments fall back to `1970` so malformed input cannot throw
+ * or fabricate extreme dates.
  *
  * Public for the same reason as [toDayStatus] below.
  */
-fun parseDate(value: String): LocalDate =
-    runCatching { LocalDate.parse(value) }.getOrElse {
-        val year = value.take(4).toIntOrNull() ?: 1970
-        // The month is characters 5..7, not character 5 — "2026-12-30" has a two-digit
-        // month, and take(5) would have read only the leading `1`.
-        val month = value.drop(5).take(2).toIntOrNull() ?: 1
-        LocalDate(year, month.coerceIn(1, 12), 1)
-    }
+fun parseDate(value: String): LocalDate {
+    val trimmed = value.trim()
+    runCatching { LocalDate.parse(trimmed) }.getOrNull()
+        ?.takeIf { it.year in 1970..9999 }
+        ?.let { return it }
+
+    val parts = trimmed.split('-')
+    val year = parts.getOrNull(0)
+        ?.takeIf { it.length == 4 }
+        ?.toIntOrNull()
+        ?.takeIf { it in 1970..9999 }
+        ?: 1970
+    val month = parts.getOrNull(1)
+        ?.take(2)
+        ?.toIntOrNull()
+        ?.coerceIn(1, 12)
+        ?: 1
+    return runCatching { LocalDate(year, month, 1) }.getOrElse { LocalDate(1970, 1, 1) }
+}
 
 /**
  * The backend's day status → [DayStatus].

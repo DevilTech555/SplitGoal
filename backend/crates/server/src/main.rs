@@ -1,6 +1,6 @@
 //! Entry point.
 
-use common::auth::verifier_from_env;
+use common::auth::JwtVerifier;
 use server::config::ServerConfig;
 use server::routes;
 use server::state::AppState;
@@ -19,7 +19,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let config = ServerConfig::from_env().map_err(|e| format!("config: {e}"))?;
 
-    let verifier = verifier_from_env().map_err(|e| format!("JWT_PUBLIC_KEY_PEM: {e}"))?;
+    let verifier = config
+        .jwt_public_key_pem
+        .as_deref()
+        .map(JwtVerifier::from_pem)
+        .transpose()
+        .map_err(|e| format!("JWT_PUBLIC_KEY_PEM: {e}"))?;
 
     let auth_state = server::auth::AuthGuardState::new(
         verifier.map(Arc::new),

@@ -47,22 +47,29 @@ pub async fn sync(
         .await?;
     }
 
+    let avatar_set = body.avatar_url.is_some();
+    let avatar_val = body.avatar_url.as_ref().and_then(|v| v.as_deref());
+    let push_set = body.push_token.is_some();
+    let push_val = body.push_token.as_ref().and_then(|v| v.as_deref());
+
     let row = sqlx::query_as::<_, UserRow>(
         r#"
         INSERT INTO users (id, display_name, avatar_url, push_token)
         VALUES ($1, $2, $3, $4)
         ON CONFLICT (id) DO UPDATE
            SET display_name = EXCLUDED.display_name,
-               avatar_url   = COALESCE(EXCLUDED.avatar_url, users.avatar_url),
-               push_token   = COALESCE(EXCLUDED.push_token, users.push_token),
+               avatar_url   = CASE WHEN $5 THEN EXCLUDED.avatar_url ELSE users.avatar_url END,
+               push_token   = CASE WHEN $6 THEN EXCLUDED.push_token ELSE users.push_token END,
                updated_at   = now()
         RETURNING id, display_name, avatar_url, push_token, created_at, updated_at
         "#,
     )
     .bind(user.user_id)
     .bind(name)
-    .bind(body.avatar_url.as_deref())
-    .bind(body.push_token.as_deref())
+    .bind(avatar_val)
+    .bind(push_val)
+    .bind(avatar_set)
+    .bind(push_set)
     .fetch_one(&mut *conn)
     .await
     .map_err(ApiError::from_pg)?;

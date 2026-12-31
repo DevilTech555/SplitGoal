@@ -64,27 +64,6 @@ pub async fn redeem(
 ) -> Result<RewardRedemptionRow, ApiError> {
     let mut tx = conn.begin().await?;
 
-    // CON-004: a retry with the same key returns the original voucher.
-    if let Some(key) = idempotency_key {
-        let existing = sqlx::query_as::<_, RewardRedemptionRow>(
-            r#"
-            SELECT r.id, r.reward_id, r.couple_id, r.redeemed_by, r.status, r.redeemed_at, r.fulfilled_at,
-                   w.title AS reward_title, w.cost_points AS reward_cost_points
-              FROM reward_redemptions r
-              JOIN rewards w ON w.id = r.reward_id
-             WHERE r.idempotency_key = $1
-            "#,
-        )
-        .bind(key)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        if let Some(row) = existing {
-            tx.commit().await?;
-            return Ok(row);
-        }
-    }
-
     let reward = sqlx::query_as::<_, RewardRow>(
         "SELECT id, couple_id, created_by, title, cost_points, is_active, created_at FROM rewards WHERE id = $1 FOR UPDATE",
     )
@@ -92,10 +71,6 @@ pub async fn redeem(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ApiError::not_found("REWARD_NOT_FOUND", "Reward not found"))?;
-
-    if !reward.is_active {
-        return Err(ApiError::unprocessable("REWARD_INACTIVE", "Reward is no longer active"));
-    }
 
     let member = sqlx::query_as::<_, CoupleMemberRow>(
         r#"
@@ -112,6 +87,36 @@ pub async fn redeem(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ApiError::forbidden("NOT_A_MEMBER", "You are not a member of this couple"))?;
+
+    // CON-004: a retry with the same key returns the original voucher.
+    // Scoped to the caller's couple and user so another couple's voucher can never leak.
+    if let Some(key) = idempotency_key {
+        let existing = sqlx::query_as::<_, RewardRedemptionRow>(
+            r#"
+            SELECT r.id, r.reward_id, r.couple_id, r.redeemed_by, r.status, r.redeemed_at, r.fulfilled_at,
+                   w.title AS reward_title, w.cost_points AS reward_cost_points
+              FROM reward_redemptions r
+              JOIN rewards w ON w.id = r.reward_id
+             WHERE r.idempotency_key = $1
+               AND r.couple_id = $2
+               AND r.redeemed_by = $3
+            "#,
+        )
+        .bind(key)
+        .bind(reward.couple_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(row) = existing {
+            tx.commit().await?;
+            return Ok(row);
+        }
+    }
+
+    if !reward.is_active {
+        return Err(ApiError::unprocessable("REWARD_INACTIVE", "Reward is no longer active"));
+    }
 
     if member.points_balance < reward.cost_points {
         return Err(ApiError::conflict(
@@ -152,7 +157,10 @@ pub async fn redeem(
         // A unique violation on the idempotency key is a concurrent retry of the
         // same request, not a real conflict.
         match &e {
-            sqlx::Error::Database(d) if d.code().as_deref() == Some("23505") => {
+            sqlx::Error::Database(d)
+                if d.code().as_deref() == Some("23505")
+                    && d.constraint().is_some_and(|c| c.contains("idempotency")) =>
+            {
                 ApiError::conflict("DUPLICATE_REDEMPTION", "A redemption with this idempotency key already exists")
             }
             _ => ApiError::from_pg(e),
@@ -191,6 +199,8 @@ pub async fn fulfill(
     .map_err(ApiError::from_pg)?
     .ok_or_else(|| ApiError::not_found("REDEMPTION_NOT_FOUND", "Redemption not found"))?;
 
+    crate::services::pairing::require_member(conn, redemption.couple_id, user_id).await?;
+
     if redemption.redeemed_by == user_id {
         return Err(ApiError::unprocessable(
             "SELF_FULFILL",
@@ -198,16 +208,25 @@ pub async fn fulfill(
         ));
     }
 
-    sqlx::query(
-        "UPDATE reward_redemptions SET status = 'FULFILLED', fulfilled_at = now() WHERE id = $1 AND status = 'PENDING'",
+    if redemption.status != RedemptionStatus::Pending {
+        return Err(ApiError::conflict(
+            "ALREADY_FULFILLED",
+            "Redemption has already been fulfilled",
+        ));
+    }
+
+    let fulfilled_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "UPDATE reward_redemptions SET status = 'FULFILLED', fulfilled_at = now() WHERE id = $1 AND status = 'PENDING' RETURNING fulfilled_at",
     )
     .bind(redemption_id)
-    .execute(&mut *conn)
-    .await?;
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(ApiError::from_pg)?
+    .ok_or_else(|| ApiError::conflict("ALREADY_FULFILLED", "Redemption has already been fulfilled"))?;
 
     Ok(RewardRedemptionRow {
         status: RedemptionStatus::Fulfilled,
-        fulfilled_at: Some(chrono::Utc::now()),
+        fulfilled_at: Some(fulfilled_at),
         ..redemption
     })
 }

@@ -137,3 +137,63 @@ sealed interface StubResponse {
     data class Json(val text: String) : StubResponse
     data class Error(val code: HttpStatusCode, val text: String) : StubResponse
 }
+
+/** A single route rule for [StubApi]. */
+class Route(
+    private val method: String,
+    private val path: String,
+    private val responder: (Int) -> StubResponse,
+) {
+    constructor(method: String, path: String, jsonBody: String) : this(
+        method = method,
+        path = path,
+        responder = { StubResponse.Json(jsonBody) },
+    )
+
+    fun matches(request: HttpRequestData): Boolean =
+        request.method.value.equals(method, ignoreCase = true) &&
+            request.url.encodedPath == path
+
+    fun respond(callIndex: Int): StubResponse = responder(callIndex)
+}
+
+/** A lightweight [SplitGoalApi] wired over Ktor's [MockEngine]. */
+class StubApi(vararg routes: Route, token: String? = ALICE_TOKEN) {
+    val requests = mutableListOf<HttpRequestData>()
+    private val routeList = routes.toList()
+
+    val engine: MockEngine = MockEngine { request ->
+        requests += request
+        val route = routeList.lastOrNull { it.matches(request) }
+        when (val response = route?.respond(requests.size - 1)) {
+            null -> respondError(
+                HttpStatusCode.NotFound,
+                """{"error":{"code":"NOT_FOUND","message":"no stub for ${request.url.encodedPath}"}}""",
+                headersOf(HttpHeaders.ContentType, "application/json"),
+            )
+
+            is StubResponse.Error -> respondError(
+                response.code,
+                response.text,
+                headersOf(HttpHeaders.ContentType, "application/json"),
+            )
+
+            is StubResponse.Json -> respond(
+                content = response.text,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "application/json"),
+            )
+        }
+    }
+
+    val api: SplitGoalApi = SplitGoalApi(
+        config = SplitGoalConfig.LOCAL,
+        httpClient = HttpClient(engine) {
+            expectSuccess = false
+            install(ContentNegotiation) {
+                json(SplitGoalApi.defaultJson)
+            }
+        },
+        tokenProvider = StaticTokenProvider(token),
+    )
+}

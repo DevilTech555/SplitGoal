@@ -20,7 +20,6 @@ uuid = { version = "1.13", features = ["v4", "v7", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2.0"
-anyhow = "1.0"
 dotenvy = "0.15"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "request-id"] }
@@ -29,4 +28,3 @@ rand = "0.8"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 base64 = "0.22"
 tokio-stream = { version = "0.1", features = ["sync"] }
-async-trait = "0.1"

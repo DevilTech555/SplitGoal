@@ -6,21 +6,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.input.KeyboardActionHandler
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -105,7 +98,7 @@ fun PairingContent(
                 name = nameDraft,
                 draft = draft,
                 createEnabled = nameDraft.isNotBlank(),
-                joinEnabled = draft.length >= 6,
+                joinEnabled = draft.length == 6,
                 onNameChange = viewModel::onNameChange,
                 onDraftChange = viewModel::onDraftChange,
                 onCreate = viewModel::create,
@@ -159,43 +152,6 @@ private fun UnpairedCard(
     createEnabled: Boolean,
     joinEnabled: Boolean,
 ) {
-    val nameState = rememberTextFieldState("")
-    val codeState = rememberTextFieldState("")
-
-    // The ViewModel's two draft flows, mirrored into `remember`ed values so that the two
-    // `LaunchedEffect`s below are keyed on a *value* and not on the flow object. Keying on
-    // the flow would restart both effects once per composition; keying on the mirror is
-    // what makes "the flow moved" a thing that can be observed at all.
-    //
-    // The mirror is written from the field and from the flow, and the reason that does not
-    // loop is the `!=` in both. A field emission sets the mirror, which re-runs the flow→
-    // field effect, which sees that the field already agrees and stops. A flow emission
-    // (a successful join clearing the code) sets the mirror, which re-runs the field→flow
-    // effect, which sees that the flow already holds it and stops. Either direction is a
-    // one-hop, not a cycle, and `drop(1)` is not needed to break it because the observation
-    // is a snapshot read and not a flow at all.
-    var name by remember { mutableStateOf("") }
-    var code by remember { mutableStateOf("") }
-
-    LaunchedEffect(nameState) {
-        snapshotFlow { nameState.text.toString() }.collect { name = it }
-    }
-    LaunchedEffect(codeState) {
-        snapshotFlow { codeState.text.toString() }.collect { code = it }
-    }
-    LaunchedEffect(name) {
-        if (name != nameState.text.toString()) {
-            onNameChange(name)
-            nameState.setTextAndPlaceCursorAtEnd(name)
-        }
-    }
-    LaunchedEffect(code) {
-        if (code != codeState.text.toString()) {
-            onDraftChange(code)
-            codeState.setTextAndPlaceCursorAtEnd(code)
-        }
-    }
-
     Column(modifier = Modifier.fillMaxWidth()) {
         SectionHeader("Start a couple")
         Text(
@@ -205,7 +161,8 @@ private fun UnpairedCard(
         )
 
         OutlinedTextField(
-            state = nameState,
+            value = name,
+            onValueChange = onNameChange,
             label = { Text("Couple name") },
             keyboardOptions = KeyboardOptions(
                 capitalization = KeyboardCapitalization.Words,
@@ -229,7 +186,8 @@ private fun UnpairedCard(
         )
 
         OutlinedTextField(
-            state = codeState,
+            value = draft,
+            onValueChange = onDraftChange,
             label = { Text("Invite code") },
             supportingText = { Text("Six characters, valid for 48 hours.") },
             keyboardOptions = KeyboardOptions(
@@ -237,10 +195,7 @@ private fun UnpairedCard(
                 keyboardType = KeyboardType.Ascii,
                 imeAction = ImeAction.Go,
             ),
-            // `keyboardActions` belongs to the two legacy overloads — the one taking a
-            // `TextFieldState` takes `onKeyboardAction` instead, a fun interface over a
-            // single "the IME said go" callback. Which is the whole of what Enter does here.
-            onKeyboardAction = KeyboardActionHandler { if (joinEnabled) onJoin() },
+            keyboardActions = KeyboardActions(onGo = { if (joinEnabled) onJoin() }),
             modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
         )
 

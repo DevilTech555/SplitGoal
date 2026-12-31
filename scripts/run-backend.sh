@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Runs the SplitGoal backend from source, from the directory the .env lives in.
 #
-#   . scripts/run-backend.sh              # foreground, Ctrl-C to stop
-#   nohup . scripts/run-backend.sh &      # leave it running
+#   ./scripts/run-backend.sh              # foreground, Ctrl-C to stop
+#   nohup ./scripts/run-backend.sh &      # leave it running
 #
 # Must be run from `backend/` (or anywhere) — it cds itself there. dotenvy loads
 # `backend/.env` relative to the *working directory*, not the crate, so the cd is

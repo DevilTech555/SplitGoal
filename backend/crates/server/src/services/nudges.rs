@@ -27,12 +27,29 @@ pub async fn nudge(
           FROM task_instances i
           JOIN task_templates t ON t.id = i.template_id
          WHERE i.id = $1
+           FOR UPDATE OF i
         "#,
     )
     .bind(instance_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ApiError::not_found("INSTANCE_NOT_FOUND", "Task instance not found"))?;
+
+    // Verify caller belongs to this instance's couple before revealing status.
+    let is_member = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM couple_members WHERE couple_id = $1 AND user_id = $2)",
+    )
+    .bind(instance.couple_id)
+    .bind(nudged_by)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if !is_member {
+        return Err(ApiError::forbidden(
+            "NOT_A_MEMBER",
+            "You are not a member of this task's couple",
+        ));
+    }
 
     // REQ-008: only a PARTIAL duo task can be nudged.
     if instance.status != InstanceStatus::Partial {

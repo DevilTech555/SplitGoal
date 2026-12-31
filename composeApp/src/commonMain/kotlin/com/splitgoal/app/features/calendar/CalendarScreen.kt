@@ -67,7 +67,8 @@ fun CalendarScreen(
             Gap(12.dp)
             MonthHeader(
                 label = monthLabel(month),
-                canGoBack = !viewModel.isCurrentMonth(),
+                canGoBack = true,
+                canGoForward = !viewModel.isCurrentMonth(),
                 onBack = viewModel::back,
                 onNext = viewModel::forward,
             )
@@ -131,6 +132,7 @@ fun CalendarScreen(
 private fun MonthHeader(
     label: String,
     canGoBack: Boolean,
+    canGoForward: Boolean,
     onBack: () -> Unit,
     onNext: () -> Unit,
 ) {
@@ -159,8 +161,12 @@ private fun MonthHeader(
             color = scheme.onSurface,
         )
 
-        TextButton(onClick = onNext) {
-            Text(text = "›", style = MaterialTheme.typography.titleLarge, color = scheme.primary)
+        TextButton(onClick = onNext, enabled = canGoForward) {
+            Text(
+                text = "›",
+                style = MaterialTheme.typography.titleLarge,
+                color = if (canGoForward) scheme.primary else scheme.onSurfaceVariant,
+            )
         }
     }
 }

@@ -76,19 +76,16 @@ class SessionManagerTest {
     /**
      * A store holding something that is not a JWT.
      *
-     * The state is `SignedIn` — the store said there was a token and the manager does
-     * not re-read it to check — but nothing parsed, so `userId()` is null and
-     * `isExpired()` is null. Signed-in *and* unidentifiable is the state that sends the
-     * user to the auth gate, and it has to be reachable without throwing.
-     *
-     * The parse is private, so these are the only two ways to see it: the state says one
-     * thing and the id says the other.
+     * Corrupt initial entries must not enter `SignedIn`: the manager starts
+     * `SignedOut` with no cached claims and returns null from `currentToken()` so
+     * garbage left in storage cannot be sent as a bearer token.
      */
     @Test
-    fun aCorruptStoreEntryIsSignedInButUnreadable() = runTest {
+    fun aCorruptStoreEntryStartsSignedOut() = runTest {
         val session = SessionManager(InMemoryKeyValueStore("left-over-from-a-half-finished-login"))
 
-        assertIs<Session.State.SignedIn>(session.state.value)
+        assertIs<Session.State.SignedOut>(session.state.value)
+        assertNull(session.currentToken())
         assertNull(session.userId())
         assertNull(session.cachedUserId())
         assertNull(session.isExpired(), "no claims, so no expiry to compare")

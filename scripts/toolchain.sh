@@ -4,7 +4,7 @@
 #
 # Nothing here is installed system-wide: rustup lives in ~/.cargo and the
 # Temurin JDK 21 in ~/.jdks, so no sudo is required to build this repo.
-# The Makefile sources it automatically.
+# scripts/run-backend.sh sources it automatically.
 
 _SPLITGOAL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export SPLITGOAL_ROOT="$_SPLITGOAL_ROOT"

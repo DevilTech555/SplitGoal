@@ -96,7 +96,10 @@ fun SplitGoalTheme(
 }
 
 /** The four states of [com.splitgoal.shared.domain.DayStatus], as the grid draws them. */
-internal fun Color.forDayStatus(status: com.splitgoal.shared.domain.DayStatus): Color = when (status) {
+internal fun Color.forDayStatus(status: com.splitgoal.shared.domain.DayStatus): Color = dayColor(status)
+
+/** Colour for a calendar cell or legend chip representing [status]. */
+internal fun dayColor(status: com.splitgoal.shared.domain.DayStatus): Color = when (status) {
     com.splitgoal.shared.domain.DayStatus.PERFECT -> Perfect
     com.splitgoal.shared.domain.DayStatus.PARTIAL -> Partial
     com.splitgoal.shared.domain.DayStatus.MISSED -> Missed

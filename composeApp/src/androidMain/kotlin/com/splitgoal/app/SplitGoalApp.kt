@@ -1,6 +1,7 @@
 package com.splitgoal.app
 
 import android.app.Application
+import com.navbyte.authservice.sdk.client.ClientAuthSdk
 import com.splitgoal.shared.auth.KeyValueStore
 import com.splitgoal.shared.di.splitGoalModule
 import com.splitgoal.shared.network.SplitGoalConfig
@@ -42,8 +43,23 @@ class SplitGoalApp : Application() {
                 ),
             )
         }
+
+        // Before the first composition: SplitGoalRoot reads AuthSdk.authState, which
+        // is only restored once the SDK knows where the auth server is.
+        ClientAuthSdk.initialize(
+            baseUrl = AUTH_BASE_URL,
+            sdkAppToken = SDK_APP_TOKEN,
+        )
     }
 }
+
+// The auth server. 10.0.2.2 is the emulator's alias for the host machine; a
+// physical device needs the LAN IP of wherever auth_server runs.
+private const val AUTH_BASE_URL = "http://10.0.2.2:8080"
+
+// The backend-issued, 10-year SDK App Token. Admin console → the SplitGoal client
+// app → generate SDK token, or `POST /admin/clients/{id}/sdk-token`.
+private const val SDK_APP_TOKEN = "PASTE-SDK-APP-TOKEN"
 
 /**
  * The store for this platform.

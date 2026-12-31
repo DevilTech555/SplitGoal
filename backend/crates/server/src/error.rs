@@ -1,3 +1,80 @@
+//! HTTP error type and the `{"error": {"code", "message"}}` envelope.
+
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::json;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("{code}: {message}")]
+    Status {
+        status: StatusCode,
+        code: &'static str,
+        message: String,
+    },
+    #[error("database error: {0}")]
+    Db(sqlx::Error),
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl ApiError {
+    pub fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Status {
+            status: StatusCode::BAD_REQUEST,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn unauthorized(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Status {
+            status: StatusCode::UNAUTHORIZED,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Status {
+            status: StatusCode::FORBIDDEN,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn not_found(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Status {
+            status: StatusCode::NOT_FOUND,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Status {
+            status: StatusCode::CONFLICT,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn unprocessable(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Status {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn internal(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Status {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code,
+            message: message.into(),
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::Status { code, .. } => code,
@@ -30,7 +107,8 @@ impl IntoResponse for ApiError {
         let body = self.body();
         let mut resp = (status, axum::Json(body)).into_response();
         // `x-error-code` so clients can branch without parsing the body.
-        resp.headers_mut().insert("x-error-code", code.parse().unwrap());
+        resp.headers_mut()
+            .insert("x-error-code", HeaderValue::from_static(code));
         resp
     }
 }
@@ -45,6 +123,18 @@ impl From<std::convert::Infallible> for ApiError {
     fn from(e: std::convert::Infallible) -> Self {
         match e {}
     }
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::from_pg(err)
+    }
+}
+
+/// Parses a path UUID parameter, returning `400 INVALID_ID` on malformed input.
+pub fn parse_uuid(raw: &str) -> Result<uuid::Uuid, ApiError> {
+    uuid::Uuid::parse_str(raw.trim())
+        .map_err(|_| ApiError::bad_request("INVALID_ID", format!("`{raw}` is not a valid UUID")))
 }
 
 /// Renders a `sqlx::Error` as the message clients see.
@@ -113,3 +203,9 @@ impl ApiError {
                     "23503" => Some(ApiError::conflict("REFERENCED_ROW_MISSING", db_message(&err))),
                     _ => None,
                 }
+            }
+            _ => None,
+        };
+        classified.unwrap_or(Self::Db(err))
+    }
+}

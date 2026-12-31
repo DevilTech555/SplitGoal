@@ -36,6 +36,12 @@ pub async fn summary(
                 .next()
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| ApiError::bad_request("INVALID_MONTH", format!("`{raw}` is not YYYY-MM")))?;
+            if parts.next().is_some() {
+                return Err(ApiError::bad_request("INVALID_MONTH", format!("`{raw}` is not YYYY-MM")));
+            }
+            if !(1970..=9999).contains(&y) {
+                return Err(ApiError::bad_request("INVALID_MONTH", format!("year {y} is out of range (1970..=9999)")));
+            }
             if !(1..=12).contains(&m) {
                 return Err(ApiError::bad_request("INVALID_MONTH", format!("month {m} is out of range")));
             }

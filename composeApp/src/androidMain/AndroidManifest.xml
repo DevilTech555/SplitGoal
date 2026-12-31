@@ -9,9 +9,16 @@
     -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!--
+        usesCleartextTraffic: http://10.0.2.2:8080 (auth server) and the dev
+        backend are cleartext.
+        shortcut: covers the whole app, not a per-domain networkSecurityConfig;
+        tighten when release gets a real TLS URL.
+    -->
     <application
         android:name=".SplitGoalApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="true"
         android:icon="@android:drawable/sym_def_app_icon"
         android:label="SplitGoal"
         android:supportsRtl="true"

@@ -3,6 +3,9 @@ package com.splitgoal.app.features.rewards
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.splitgoal.app.components.newIdempotencyKey
+import com.splitgoal.app.network.EventHandlers
+import com.splitgoal.app.network.EventSubscriptions
+import com.splitgoal.app.network.collectEvents
 import com.splitgoal.app.network.isNoCouple
 import com.splitgoal.app.network.payloadOr
 import com.splitgoal.app.network.tryApi
@@ -16,7 +19,9 @@ import com.splitgoal.shared.data.map
 import com.splitgoal.shared.domain.Couple
 import com.splitgoal.shared.domain.Redemption
 import com.splitgoal.shared.domain.Reward
+import com.splitgoal.shared.network.ServerEvent
 import com.splitgoal.shared.network.SplitGoalApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -154,6 +159,26 @@ class RewardsViewModel(
     }
 
     /**
+     * TASK-017 subscription: refresh balance, catalogue, and redemption history when the
+     * partner redeems a reward or when the SSE stream reports missed events via [ServerEvent.Resync].
+     */
+    fun subscribe(events: SharedFlow<ServerEvent>, subscriptions: EventSubscriptions): Job =
+        collectEvents(
+            scope = viewModelScope,
+            events = events,
+            subscriptions = subscriptions,
+            handlers = object : EventHandlers {
+                override fun onRewardRedeemed(event: ServerEvent.RewardRedeemed) {
+                    refresh()
+                }
+
+                override fun onResync(event: ServerEvent.Resync) {
+                    refresh()
+                }
+            },
+        )
+
+    /**
      * REQ-007. The points are spent server-side and the balance is re-read.
      *
      * Both lists are reloaded and not patched. The redemption response does not carry the
@@ -164,7 +189,6 @@ class RewardsViewModel(
     fun redeem(reward: Reward) {
         if (reward.id in inFlight) return
         inFlight += reward.id
-        val before = _rewards.value.payloadOr(baseline.get())
 
         viewModelScope.launch {
             val result = tryApi {
@@ -177,8 +201,8 @@ class RewardsViewModel(
             if (result.value != null) {
                 refresh()
             } else {
-                _rewards.value = UiState.Failed(result.error!!, restore = before)
-                _notices.emit(result.error.why())
+                // Keep the loaded rewards list intact; surface the error through the notice Snackbar.
+                _notices.emit(result.error!!.why())
             }
         }
     }

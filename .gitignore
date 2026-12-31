@@ -25,7 +25,9 @@ backend/target/
 !deploy/.env
 
 # --- Debug probes (machine-local, not for the repo) ---
-
+composeApp/src/commonMain/kotlin/com/splitgoal/app/Probe.kt
+shared/src/commonMain/kotlin/com/splitgoal/shared/network/SseProbe.kt
+composeApp/src/commonTest/kotlin/com/splitgoal/app/DbgMain.kt
 
 # --- OS / editor ---
 .DS_Store

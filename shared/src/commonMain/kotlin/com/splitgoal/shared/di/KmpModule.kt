@@ -44,6 +44,11 @@ fun splitGoalModule(
 
     single { keyValueStore }
 
+    // Koin's singleOf resolves every constructor parameter, including ones with
+    // default values, so Json must be in the graph even though SplitGoalApi
+    // defaults it.
+    single { SplitGoalApi.defaultJson }
+
     single { SessionManager(get()) }
     single<com.splitgoal.shared.auth.TokenProvider> { get<SessionManager>() }
 

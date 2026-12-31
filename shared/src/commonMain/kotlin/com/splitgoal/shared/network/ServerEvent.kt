@@ -2,6 +2,7 @@ package com.splitgoal.shared.network
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 
 /**
@@ -102,6 +103,15 @@ sealed interface ServerEvent {
     ) : ServerEvent
 
     /**
+     * Emitted when a slow SSE consumer fell behind the broadcast buffer and missed
+     * [skipped] events; subscribers should re-fetch current state.
+     */
+    data class Resync(
+        override val coupleId: String,
+        val skipped: Long,
+    ) : ServerEvent
+
+    /**
      * A frame this build has no case for — a type it has never seen, or one it has and
      * whose payload no longer decodes.
      *
@@ -169,6 +179,10 @@ internal fun parseServerEvent(name: String?, payload: String, json: Json): Serve
             )
         }
 
+        "RESYNC" -> decoded<ServerEventDto.Resync>(json, payload)?.let {
+            ServerEvent.Resync(it.couple_id, it.skipped)
+        }
+
         else -> null
     } ?: ServerEvent.Unknown(name = typeName, payload = payload)
 }
@@ -230,5 +244,11 @@ internal object ServerEventDto {
         val reward_id: String,
         val redeemed_by: String,
         val cost_points: Int,
+    )
+
+    @Serializable
+    data class Resync(
+        val couple_id: String,
+        val skipped: Long = 0L,
     )
 }

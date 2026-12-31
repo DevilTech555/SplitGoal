@@ -64,7 +64,7 @@ pub async fn day_counts(
 /// Walks the window backwards from `today`, counting streak days and spending a
 /// freeze on each gap.
 ///
-/// Returns `(current, longest)`.
+/// Returns `(current, longest, freezes_spent)`.
 pub fn evaluate_streak(days: &[DayCounts], today: NaiveDate, freezes_available: i32) -> (i32, i32, i32) {
     let by_date: std::collections::HashMap<NaiveDate, &DayCounts> = days.iter().map(|d| (d.day, d)).collect();
 
@@ -134,45 +134,53 @@ pub async fn recalculate(
     couple_id: Uuid,
     window_days: i64,
 ) -> Result<(i32, i32), ApiError> {
+    let mut tx = conn.begin().await?;
+
     let couple = sqlx::query_as::<_, CoupleRow>(
-        "SELECT id, name, invite_code, invite_expires_at, timezone, couple_xp, current_streak, longest_streak, streak_freezes_available, streak_freezes_spent, status, created_at FROM couples WHERE id = $1",
+        "SELECT id, name, invite_code, invite_expires_at, timezone, couple_xp, current_streak, longest_streak, streak_freezes_available, streak_freezes_spent, status, created_at FROM couples WHERE id = $1 FOR UPDATE",
     )
     .bind(couple_id)
-    .fetch_optional(&mut *conn)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(ApiError::from_pg)?
     .ok_or_else(|| ApiError::not_found("COUPLE_NOT_FOUND", "Couple not found"))?;
 
     let today = crate::services::tasks::today_in(&couple.timezone)?;
     let from = today - chrono::Duration::days(window_days);
-    let days = day_counts(conn, couple_id, from, today).await?;
+    let days = day_counts(&mut *tx, couple_id, from, today).await?;
 
     let earned = couple.streak_freezes_available + couple.streak_freezes_spent;
     let (current, longest, spent_in_window) = evaluate_streak(&days, today, earned);
     let longest = longest.max(couple.longest_streak);
 
-    // Only the newly-bridged days are charged. A window that has slid off an old
-    // gap day makes `spent_in_window` shrink, and `GREATEST` on the counter keeps
-    // that from turning into a negative charge — or a refund.
-    let charge = (spent_in_window - couple.streak_freezes_spent).max(0);
+    // Recompute both spent and available from the earned budget so filling a past
+    // gap restores the freeze that had been spent bridging it. Keeping `spent`
+    // monotonic with `GREATEST` meant a retroactive completion never refunded the
+    // freeze even though the gap no longer existed.
+    // Trade-off: if an unbridged gap ever ages out of `window_days` (373d), its
+    // freeze returns to `available`.
+    let new_spent = spent_in_window;
+    let new_available = (earned - new_spent).max(0);
 
     sqlx::query(
         r#"
         UPDATE couples
            SET current_streak = $2,
                longest_streak = $3,
-               streak_freezes_available = GREATEST(streak_freezes_available - $4, 0),
-               streak_freezes_spent = GREATEST(streak_freezes_spent, $5)
+               streak_freezes_available = $4,
+               streak_freezes_spent = $5
          WHERE id = $1
         "#,
     )
     .bind(couple_id)
     .bind(current)
     .bind(longest)
-    .bind(charge)
-    .bind(spent_in_window)
-    .execute(&mut *conn)
+    .bind(new_available)
+    .bind(new_spent)
+    .execute(&mut *tx)
     .await?;
+
+    tx.commit().await?;
 
     Ok((current, longest))
 }
@@ -274,6 +282,14 @@ mod tests {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct FreezePurchase {
+    pub points_balance: i32,
+    pub streak_freezes_available: i32,
+    pub current_streak: i32,
+    pub longest_streak: i32,
+}
+
 /// `POST /v1/couples/me/streak-freeze` — buy one freeze with points.
 ///
 /// REQ-006's other half. `streak_freezes_available` was, until this, a column
@@ -289,7 +305,7 @@ pub async fn buy_freeze(
     couple_id: Uuid,
     user_id: Uuid,
     cost: i32,
-) -> Result<i32, ApiError> {
+) -> Result<FreezePurchase, ApiError> {
     if cost <= 0 {
         return Err(ApiError::unprocessable("INVALID_FREEZE_COST", "A freeze must cost more than 0 points"));
     }
@@ -334,5 +350,20 @@ pub async fn buy_freeze(
 
     tx.commit().await?;
 
-    Ok(balance - cost)
+    // Re-derive the streak so a freeze bought after a gap bridges it right away
+    // and the returned inventory reflects any newly charged freeze.
+    let (current_streak, longest_streak) = recalculate(conn, couple_id, 373).await?;
+    let streak_freezes_available: i32 = sqlx::query_scalar(
+        "SELECT streak_freezes_available FROM couples WHERE id = $1",
+    )
+    .bind(couple_id)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    Ok(FreezePurchase {
+        points_balance: balance - cost,
+        streak_freezes_available,
+        current_streak,
+        longest_streak,
+    })
 }

@@ -23,7 +23,7 @@ package com.splitgoal.app.features.auth_gate
 private object AndroidAuthTokenSource : AuthTokenSource {
 
     @Volatile
-    private var override: String? = null
+    internal var override: String? = null
 
     override suspend fun acquire(): String? =
         override ?: System.getenv("SPLITGOAL_AUTH_TOKEN")?.takeIf { it.isNotBlank() }

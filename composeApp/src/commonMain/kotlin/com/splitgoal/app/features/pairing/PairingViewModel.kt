@@ -132,6 +132,7 @@ class PairingViewModel(
 
     /** The write's outcome, in one place because both writes end the same three ways. */
     private fun settle(result: ApiResult<Couple>) {
+        setBusy(creating = false, joining = false)
         when {
             result.value != null -> {
                 val found = PairingState.Findings(result.value)
@@ -144,12 +145,17 @@ class PairingViewModel(
         }
     }
 
-    private fun busy(): Boolean {
-        val current = _state.value.dataOrNull as? PairingState.Findings ?: return false
-        return current.createBusy || current.joinBusy
-    }
+    private val _creating = MutableStateFlow(false)
+    val creating: StateFlow<Boolean> = _creating.asStateFlow()
+
+    private val _joining = MutableStateFlow(false)
+    val joining: StateFlow<Boolean> = _joining.asStateFlow()
+
+    private fun busy(): Boolean = _creating.value || _joining.value
 
     private fun setBusy(creating: Boolean = false, joining: Boolean = false) {
+        _creating.value = creating
+        _joining.value = joining
         val current = _state.value.dataOrNull as? PairingState.Findings ?: return
         _state.value = UiState.Loaded(
             current.copy(createBusy = creating, joinBusy = joining),

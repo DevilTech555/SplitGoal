@@ -84,8 +84,8 @@ fun RewardCard(
  * the points are already gone from the ledger (CON-002's append-only rule means a cancellation
  * would be a second, offsetting row), so what is left to do is hand over the thing.
  *
- * [mine] decides whether the button says "Mark fulfilled" or nothing at all. The backend does
- * not restrict who may fulfil, and a partner's own redemption is not theirs to close.
+ * [mine] decides whether the button says "Fulfilled" or nothing at all. The backend enforces
+ * `422 SELF_FULFILL`, so only the *other* partner (`!mine`) can mark a pending redemption fulfilled.
  */
 @Composable
 fun RedemptionRow(
@@ -122,7 +122,7 @@ fun RedemptionRow(
                 )
             }
 
-            if (mine && redemption.status == RedemptionStatus.PENDING) {
+            if (!mine && redemption.status == RedemptionStatus.PENDING) {
                 TextButton(onClick = { onFulfill(redemption) }) {
                     Text(
                         text = "Fulfilled",

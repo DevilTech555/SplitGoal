@@ -1,16 +1,69 @@
+package com.splitgoal.app.network
+
+import com.splitgoal.shared.network.ServerEvent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
+
+/**
+ * Callback surface for realtime [ServerEvent]s.
  *
- * A free function and not a `@Composable`, because only *one* subscriber is composable. The
- * three ViewModels subscribe from `viewModelScope` and would have to be given a scope they do
- * not have; the one composable caller passes its own `LaunchedEffect` scope and is the only
- * reason the scope is a parameter at all.
+ * Every method has a no-op default so implementations only need to override
+ * the events they actually care about.
+ */
+interface EventHandlers {
+    fun onPartnerTask(event: ServerEvent.TaskChecked) {}
+    fun onDuoCompleted(event: ServerEvent.DuoCompleted) {}
+    fun onNudge(event: ServerEvent.PartnerNudge) {}
+    fun onRewardRedeemed(event: ServerEvent.RewardRedeemed) {}
+    fun onResync(event: ServerEvent.Resync) {}
+}
+
+/**
+ * Routes a [ServerEvent] to the matching [EventHandlers] callback.
  *
- * **A throwing handler is swallowed, and only it.** Every re-fetch here is a `viewModelScope.
- * launch` of a load that has already reported its own failure through `UiState.Failed`, so what
- * is left to catch is a handler that threw on its own account. Dropping one event beats taking
- * the stream down with it — a subscriber that let a bug propagate would stop the *other* three
- * screens from ever hearing about the next event. The `CancellationException` re-throw above it
- * is the same one [tryApi] makes: a scope shutting down is not a failed event, and logging it
- * would report a dropped connection every time the user signed out.
+ * When [filterOwn] is enabled, events that were originated by [meId] are
+ * dropped — the local client already knows about its own actions, so they are
+ * only interesting when they came from the partner.
+ */
+class EventSubscriptions(
+    private val meId: String,
+    private val filterOwn: Boolean = true,
+) {
+
+    /** A copy of this subscription that only delivers events originating from the partner. */
+    fun forMe(): EventSubscriptions = EventSubscriptions(meId, filterOwn = true)
+
+    /** A copy of this subscription that delivers every event, including the user's own. */
+    fun forEveryone(): EventSubscriptions = EventSubscriptions(meId, filterOwn = false)
+
+    fun dispatch(event: ServerEvent, handlers: EventHandlers) {
+        when (event) {
+            is ServerEvent.TaskChecked ->
+                if (!filterOwn || event.userId != meId) handlers.onPartnerTask(event)
+
+            is ServerEvent.DuoCompleted ->
+                handlers.onDuoCompleted(event)
+
+            is ServerEvent.PartnerNudge ->
+                if (!filterOwn || event.nudgedBy != meId) handlers.onNudge(event)
+
+            is ServerEvent.RewardRedeemed ->
+                if (!filterOwn || event.redeemedBy != meId) handlers.onRewardRedeemed(event)
+
+            is ServerEvent.Resync ->
+                handlers.onResync(event)
+
+            is ServerEvent.Unknown -> Unit
+        }
+    }
+}
+
+/**
+ * Collects [events] in [scope] and dispatches each one through [subscriptions].
+ *
+ * @return the [Job] backing the collection, so callers can cancel it.
  */
 fun collectEvents(
     scope: CoroutineScope,
@@ -18,14 +71,5 @@ fun collectEvents(
     subscriptions: EventSubscriptions,
     handlers: EventHandlers,
 ): Job = scope.launch {
-    events.collect { event ->
-        // A plain call and not a `runCatching`. The first draft swallowed a throwing handler so
-        // that one bad event could not take the stream down, and the compiler called the line
-        // dead for it — which is the *same* complaint a Boolean return earned, and the right
-        // one: every handler here is a `viewModelScope.launch` of a load that has already
-        // reported its own failure through `UiState.Failed`, so a handler that throws on its own
-        // account has nothing left to report and nothing to be protected from. A bug in a
-        // handler is a bug in the screen, and it should say so.
-        subscriptions.dispatch(event, handlers)
-    }
+    events.collect { event -> subscriptions.dispatch(event, handlers) }
 }
